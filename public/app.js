@@ -8,6 +8,34 @@
   const EQ_KEY = 'naviffy_eq_v1';
   const OFFLINE_SONGS_KEY = 'naviffy_offline_songs_v1';
   const OFFLINE_AUDIO_CACHE = 'naviffy-offline-audio-v1';
+  const STATS_KEY = 'naviffy_stats_v1';
+
+  function loadStats() {
+    try {
+      const s = JSON.parse(localStorage.getItem(STATS_KEY) || '{}');
+      return {
+        musicSec: Number(s.musicSec || 0),
+        radioSec: Number(s.radioSec || 0),
+        podcastSec: Number(s.podcastSec || 0),
+        soulseekDownloads: Number(s.soulseekDownloads || 0),
+        radioByStation: s.radioByStation && typeof s.radioByStation === 'object' ? s.radioByStation : {}
+      };
+    } catch {
+      return { musicSec: 0, radioSec: 0, podcastSec: 0, soulseekDownloads: 0, radioByStation: {} };
+    }
+  }
+
+  function saveStats() {
+    localStorage.setItem(STATS_KEY, JSON.stringify(state.stats));
+  }
+
+  function formatHoursMins(sec) {
+    const totalMin = Math.floor((Number(sec) || 0) / 60);
+    if (totalMin < 60) return `${totalMin}m`;
+    const h = Math.floor(totalMin / 60);
+    const m = totalMin % 60;
+    return m ? `${h}h ${m}m` : `${h}h`;
+  }
 
   // One-time seamless migration from legacy single-f localStorage keys
   ['auth_v1', 'settings_v1', 'pinned_radios_v1', 'recent_radios_v1', 'radio_history_v1', 'station_prefs_v1', 'eq_v1', 'offline_songs_v1'].forEach((suffix) => {
@@ -247,7 +275,9 @@
     podcasts: [],
     podcastProgress: {},
     podcastSpeed: Number(loadSettings().podcastSpeed || 1),
-    lastPodSyncAt: 0
+    lastPodSyncAt: 0,
+    stats: loadStats(),
+    wakeLock: null
   };
 
   // DOM helpers
@@ -564,9 +594,15 @@
     else if (view === 'playlist') renderPlaylist(params.id);
     else if (view === 'queue') renderQueue();
     else if (view === 'settings') renderSettings();
+    else if (view === 'stats') renderStats();
     else if (view === 'podcasts') renderPodcasts();
     else if (view === 'podcast') renderPodcastShow(params.id);
   }
+
+  $('mobile-stats-btn').addEventListener('click', () => {
+    state.history = [];
+    navigate('stats', null, false);
+  });
 
   $('mobile-settings-btn').addEventListener('click', () => {
     state.history = [];
@@ -753,6 +789,8 @@
           });
           const res = await r.json();
           if (!r.ok || !res.queued) throw new Error(res.error || 'Download failed');
+          state.stats.soulseekDownloads += 1;
+          saveStats();
           btn.textContent = 'Downloading ✓';
           showToast(`Downloading ${item.shortName} — Naviffy will auto-sync!`);
         } catch (err) {
@@ -1156,6 +1194,7 @@
     $('np-progress-wrap').style.visibility = isRadio ? 'hidden' : 'visible';
 
     syncActiveRadioCards();
+    updateDrivingUI();
     if (state.lyricsOpen) loadCurrentLyrics();
   }
 
@@ -3701,6 +3740,230 @@
       errEl.classList.remove('hidden');
     }
   });
+
+  // --- Listening Stats Tracker (ticks every 10s while audio is playing) ---
+  setInterval(() => {
+    if (audio.paused || !state.currentItem) return;
+    if (state.currentItem.type === 'song') {
+      state.stats.musicSec += 10;
+    } else if (state.currentItem.type === 'podcast') {
+      state.stats.podcastSec += 10;
+    } else if (state.currentItem.type === 'radio') {
+      state.stats.radioSec += 10;
+      const id = String(state.currentItem.id);
+      const cur = state.stats.radioByStation[id] || { name: state.currentItem.name, sec: 0 };
+      cur.name = state.currentItem.name;
+      cur.sec += 10;
+      state.stats.radioByStation[id] = cur;
+    }
+    saveStats();
+  }, 10000);
+
+  async function renderStats() {
+    $('topbar-title').textContent = 'Naviffy Stats';
+    const vc = $('view-container');
+    vc.innerHTML = '<p style="color:var(--text-secondary)">Loading your listening stats...</p>';
+
+    try {
+      const [scanRes, freqRes] = await Promise.all([
+        api('getScanStatus').catch(() => ({ scanStatus: {} })),
+        api('getAlbumList2', { type: 'frequent', size: 6 }).catch(() => ({ albumList2: {} })),
+        loadPodcastState()
+      ]);
+
+      const totalTracks = scanRes.scanStatus?.count || 0;
+      const topAlbums = freqRes.albumList2?.album || [];
+      const st = state.stats;
+      const totalSec = st.musicSec + st.radioSec + st.podcastSec;
+      const completedPods = Object.values(state.podcastProgress || {}).filter((p) => p && p.completed).length;
+
+      const mPct = totalSec ? (st.musicSec / totalSec) * 100 : 34;
+      const rPct = totalSec ? (st.radioSec / totalSec) * 100 : 33;
+      const pPct = totalSec ? (st.podcastSec / totalSec) * 100 : 33;
+
+      vc.innerHTML = `
+        <div class="stats-kpi-grid">
+          <div class="stats-kpi-card">
+            <div class="stats-kpi-label">Library Tracks</div>
+            <div class="stats-kpi-value">${totalTracks.toLocaleString()}</div>
+            <div class="stats-kpi-sub">On Navidrome</div>
+          </div>
+          <div class="stats-kpi-card">
+            <div class="stats-kpi-label">Listening Time</div>
+            <div class="stats-kpi-value">${formatHoursMins(totalSec)}</div>
+            <div class="stats-kpi-sub">Music • Radio • Podcasts</div>
+          </div>
+          <div class="stats-kpi-card">
+            <div class="stats-kpi-label">Radio Discoveries</div>
+            <div class="stats-kpi-value">${state.radioHistory.length}</div>
+            <div class="stats-kpi-sub">${st.soulseekDownloads} sent to Soulseek</div>
+          </div>
+          <div class="stats-kpi-card">
+            <div class="stats-kpi-label">Podcasts</div>
+            <div class="stats-kpi-value">${state.podcasts.length}</div>
+            <div class="stats-kpi-sub">${completedPods} episode(s) finished</div>
+          </div>
+        </div>
+
+        <section class="section">
+          <div class="section-header"><h2>Listening Mix</h2></div>
+          <div class="settings-card">
+            <div class="stats-mix-bar">
+              <div class="stats-mix-music" style="width:${mPct.toFixed(1)}%"></div>
+              <div class="stats-mix-radio" style="width:${rPct.toFixed(1)}%"></div>
+              <div class="stats-mix-pod" style="width:${pPct.toFixed(1)}%"></div>
+            </div>
+            <div class="stats-legend">
+              <span><i class="legend-dot" style="background:#1ed760"></i>Music: ${formatHoursMins(st.musicSec)}</span>
+              <span><i class="legend-dot" style="background:#f43f5e"></i>Live Radio: ${formatHoursMins(st.radioSec)}</span>
+              <span><i class="legend-dot" style="background:#38bdf8"></i>Podcasts: ${formatHoursMins(st.podcastSec)}</span>
+            </div>
+          </div>
+        </section>
+
+        <div id="stats-radio-wrap"></div>
+        <div id="stats-albums-wrap"></div>
+      `;
+
+      // Favorite Live Radio Stations
+      const radioEntries = Object.entries(st.radioByStation || {})
+        .map(([id, v]) => ({ id, name: v.name, sec: v.sec }))
+        .filter((x) => x.sec > 0)
+        .sort((a, b) => b.sec - a.sec)
+        .slice(0, 5);
+
+      if (radioEntries.length) {
+        const rw = $('stats-radio-wrap');
+        rw.innerHTML = `<section class="section"><div class="section-header"><h2>Favorite Radio Stations</h2></div><div class="stats-bar-list"></div></section>`;
+        const list = rw.querySelector('.stats-bar-list');
+        const maxSec = radioEntries[0].sec || 1;
+        radioEntries.forEach((entry) => {
+          const pct = Math.max(6, Math.round((entry.sec / maxSec) * 100));
+          const row = document.createElement('div');
+          row.className = 'stats-bar-row';
+          row.innerHTML = `
+            <div class="stats-bar-top">
+              <span>${escapeHtml(entry.name)}</span>
+              <span class="stats-bar-meta">${formatHoursMins(entry.sec)}</span>
+            </div>
+            <div class="pod-progress-track"><div class="pod-progress-fill" style="width:${pct}%;background:#f43f5e"></div></div>
+          `;
+          row.addEventListener('click', () => {
+            const found = state.radios.find((r) => String(r.id) === String(entry.id));
+            if (found) playRadioStation(found);
+          });
+          list.appendChild(row);
+        });
+      }
+
+      // Top Played Albums
+      if (topAlbums.length) {
+        const aw = $('stats-albums-wrap');
+        aw.innerHTML = `<section class="section"><div class="section-header"><h2>Top Played Albums</h2></div><div class="card-grid"></div></section>`;
+        const grid = aw.querySelector('.card-grid');
+        topAlbums.forEach((a) => grid.appendChild(createAlbumCard(a)));
+      }
+    } catch (err) {
+      vc.innerHTML = `<div class="empty-state"><h3>Couldn't load stats</h3><p>${escapeHtml(err.message)}</p></div>`;
+    }
+  }
+
+  // --- Driving / Big-Button Mode (iPhone + Desktop) ---
+  function updateDrivingUI() {
+    const overlay = $('driving-overlay');
+    if (!overlay || overlay.classList.contains('hidden')) return;
+
+    const item = state.currentItem;
+    const isRadio = item?.type === 'radio';
+    const isPodcast = item?.type === 'podcast';
+    const playing = !audio.paused && Boolean(item);
+
+    $('driving-icon-play').classList.toggle('hidden', playing);
+    $('driving-icon-pause').classList.toggle('hidden', !playing);
+
+    const badge = $('driving-badge');
+    if (isRadio && playing) {
+      badge.textContent = '● PLAYING LIVE';
+      badge.classList.add('live');
+    } else if (isPodcast) {
+      badge.textContent = `PODCAST • ${state.podcastSpeed}x`;
+      badge.classList.remove('live');
+    } else if (item) {
+      badge.textContent = playing ? 'MUSIC' : 'PAUSED';
+      badge.classList.remove('live');
+    } else {
+      badge.textContent = 'READY';
+      badge.classList.remove('live');
+    }
+
+    $('driving-prev-lbl').textContent = isPodcast ? `-${state.settings.podcastSkipBack || 15}s` : 'Prev';
+    $('driving-next-lbl').textContent = isPodcast ? `+${state.settings.podcastSkipFwd || 30}s` : 'Next';
+
+    if (!item) {
+      $('driving-title').textContent = 'Not Playing';
+      $('driving-subtitle').textContent = 'Tap a radio preset below or press Play';
+    } else if (isRadio) {
+      const m = state.radioNowPlaying;
+      $('driving-title').textContent = m?.title || item.name;
+      $('driving-subtitle').textContent = m?.artist ? `${m.artist} • ${item.name}` : item.name;
+    } else if (isPodcast) {
+      $('driving-title').textContent = item.title;
+      $('driving-subtitle').textContent = item.showTitle || 'Podcast';
+    } else {
+      $('driving-title').textContent = item.title;
+      $('driving-subtitle').textContent = `${item.artist || ''}${item.album ? ' • ' + item.album : ''}`;
+    }
+
+    // Top 4 Radio Presets (Pinned first, then Recent/All)
+    const presetsWrap = $('driving-presets');
+    const top4 = getHomeRadioStations();
+    presetsWrap.innerHTML = '';
+    if (!top4.length) {
+      presetsWrap.innerHTML = '<div style="grid-column:span 2;text-align:center;color:#8e8e93;font-size:14px">Add radio stations to see 1-tap presets here.</div>';
+    } else {
+      top4.forEach((st, idx) => {
+        const isActive = isRadio && String(item.id) === String(st.id) && playing;
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = `driving-preset-btn${isActive ? ' active' : ''}`;
+        btn.style.background = RADIO_GRADIENTS[idx % RADIO_GRADIENTS.length];
+        btn.innerHTML = `
+          <span>${escapeHtml(st.name)}</span>
+          <span class="driving-preset-sub">${isActive ? '● LIVE NOW' : 'TAP TO PLAY'}</span>
+        `;
+        btn.addEventListener('click', () => playRadioStation(st));
+        presetsWrap.appendChild(btn);
+      });
+    }
+  }
+
+  async function openDrivingMode() {
+    $('now-playing-sheet').classList.add('hidden');
+    $('driving-overlay').classList.remove('hidden');
+    updateDrivingUI();
+    try {
+      if ('wakeLock' in navigator) {
+        state.wakeLock = await navigator.wakeLock.request('screen');
+      }
+    } catch {
+      // ignore if unsupported
+    }
+  }
+
+  function closeDrivingMode() {
+    $('driving-overlay').classList.add('hidden');
+    if (state.wakeLock) {
+      state.wakeLock.release().catch(() => {});
+      state.wakeLock = null;
+    }
+  }
+
+  $('topbar-driving-btn').addEventListener('click', openDrivingMode);
+  $('np-driving-btn').addEventListener('click', openDrivingMode);
+  $('driving-exit-btn').addEventListener('click', closeDrivingMode);
+  $('driving-play').addEventListener('click', togglePlayPause);
+  $('driving-prev').addEventListener('click', playPrev);
+  $('driving-next').addEventListener('click', playNext);
 
   // Graceful image error fallback so broken/missing artwork never shows a broken icon
   $('player-art').addEventListener('error', () => {
