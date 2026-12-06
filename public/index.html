@@ -162,6 +162,9 @@
       </div>
 
       <div class="player-right desktop-only">
+        <button id="btn-eq" class="icon-btn" title="Equalizer" aria-label="Equalizer">
+          <svg viewBox="0 0 24 24"><path d="M7 18h2V6H7v12zm4 4h2V2h-2v20zm-8-8h2v-4H3v4zm12 4h2V6h-2v12zm4-8v4h2v-4h-2z"/></svg>
+        </button>
         <button id="btn-queue" class="icon-btn" title="Queue" aria-label="Queue">
           <svg viewBox="0 0 24 24"><path d="M15 6H3v2h12V6zm0 4H3v2h12v-2zM3 16h8v-2H3v2zM17 6v8.18c-.31-.11-.65-.18-1-.18-1.66 0-3 1.34-3 3s1.34 3 3 3 3-1.34 3-3V8h3V6h-5z"/></svg>
         </button>
@@ -200,14 +203,29 @@
         <svg viewBox="0 0 24 24"><path d="M7.41 8.59L12 13.17l4.59-4.58L18 10l-6 6-6-6z"/></svg>
       </button>
       <span id="np-context" class="np-context">NOW PLAYING</span>
-      <button id="np-queue-btn" class="icon-btn" aria-label="Queue">
-        <svg viewBox="0 0 24 24"><path d="M15 6H3v2h12V6zm0 4H3v2h12v-2zM3 16h8v-2H3v2zM17 6v8.18c-.31-.11-.65-.18-1-.18-1.66 0-3 1.34-3 3s1.34 3 3 3 3-1.34 3-3V8h3V6h-5z"/></svg>
-      </button>
+      <div style="display:flex;align-items:center;gap:4px">
+        <button id="np-lyrics-btn" class="icon-btn" title="Lyrics" aria-label="Lyrics">
+          <svg viewBox="0 0 24 24"><path d="M12 3v10.55c-.59-.34-1.27-.55-2-.55-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4V7h4V3h-6zm-8 14h2v2H4v-2zm0-4h2v2H4v-2zm0-4h2v2H4V9z"/></svg>
+        </button>
+        <button id="np-eq-btn" class="icon-btn" title="Equalizer" aria-label="Equalizer">
+          <svg viewBox="0 0 24 24"><path d="M7 18h2V6H7v12zm4 4h2V2h-2v20zm-8-8h2v-4H3v4zm12 4h2V6h-2v12zm4-8v4h2v-4h-2z"/></svg>
+        </button>
+        <button id="np-queue-btn" class="icon-btn" aria-label="Queue">
+          <svg viewBox="0 0 24 24"><path d="M15 6H3v2h12V6zm0 4H3v2h12v-2zM3 16h8v-2H3v2zM17 6v8.18c-.31-.11-.65-.18-1-.18-1.66 0-3 1.34-3 3s1.34 3 3 3 3-1.34 3-3V8h3V6h-5z"/></svg>
+        </button>
+      </div>
     </div>
-    <div class="np-art-container">
-      <img id="np-art" class="np-art hidden" alt="" />
-      <div id="np-art-placeholder" class="np-art-placeholder">
-        <svg viewBox="0 0 24 24"><path d="M12 3v10.55c-.59-.34-1.27-.55-2-.55-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4V7h4V3h-6z"/></svg>
+    <div class="np-body" id="np-body">
+      <div class="np-visual-col">
+        <div class="np-art-container">
+          <img id="np-art" class="np-art hidden" alt="" />
+          <div id="np-art-placeholder" class="np-art-placeholder">
+            <svg viewBox="0 0 24 24"><path d="M12 3v10.55c-.59-.34-1.27-.55-2-.55-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4V7h4V3h-6z"/></svg>
+          </div>
+        </div>
+      </div>
+      <div id="np-lyrics-panel" class="np-lyrics-panel hidden">
+        <div id="np-lyrics-content" class="np-lyrics-content">Loading lyrics...</div>
       </div>
     </div>
     <div class="np-info-row">
@@ -448,10 +466,58 @@
     </div>
   </div>
 
+  <!-- Soulseek Quick Download Modal -->
+  <div id="slsk-modal" class="modal-backdrop hidden">
+    <div class="modal-card modal-card-wide">
+      <div class="modal-header">
+        <div>
+          <h2 id="slsk-modal-title">Soulseek Quick Download</h2>
+          <div id="slsk-modal-sub" style="font-size:12px;color:var(--text-secondary);margin-top:2px">Searching free-slot peers...</div>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px">
+          <a id="slsk-open-external" href="#" target="_blank" rel="noopener" class="btn-ghost-sm hidden">Open slskd ↗</a>
+          <button id="slsk-modal-close" class="icon-btn" aria-label="Close">
+            <svg viewBox="0 0 24 24"><path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+          </button>
+        </div>
+      </div>
+      <div id="slsk-results" class="radio-dir-list" style="max-height:360px">
+        <div class="radio-dir-empty">Starting search in slskd...</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 5-Band Audio Equalizer Modal -->
+  <div id="eq-modal" class="modal-backdrop hidden">
+    <div class="modal-card modal-card-wide">
+      <div class="modal-header">
+        <h2>Audio Equalizer</h2>
+        <button id="eq-modal-close" class="icon-btn" aria-label="Close">
+          <svg viewBox="0 0 24 24"><path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+        </button>
+      </div>
+      <div class="radio-genre-chips" id="eq-presets">
+        <button type="button" class="genre-chip" data-preset="flat">Flat (Off)</button>
+        <button type="button" class="genre-chip" data-preset="rock">Classic Rock</button>
+        <button type="button" class="genre-chip" data-preset="bass">Bass Boost</button>
+        <button type="button" class="genre-chip" data-preset="acoustic">Acoustic</button>
+        <button type="button" class="genre-chip" data-preset="vocal">Vocal / NPR Talk</button>
+        <button type="button" class="genre-chip" data-preset="night">Late Night</button>
+      </div>
+      <div class="eq-sliders" id="eq-sliders">
+        <div class="eq-band"><span class="eq-val" id="eq-val-0">0 dB</span><input type="range" class="eq-range" data-band="0" min="-12" max="12" step="1" value="0" /><span class="eq-freq">60 Hz</span></div>
+        <div class="eq-band"><span class="eq-val" id="eq-val-1">0 dB</span><input type="range" class="eq-range" data-band="1" min="-12" max="12" step="1" value="0" /><span class="eq-freq">230 Hz</span></div>
+        <div class="eq-band"><span class="eq-val" id="eq-val-2">0 dB</span><input type="range" class="eq-range" data-band="2" min="-12" max="12" step="1" value="0" /><span class="eq-freq">910 Hz</span></div>
+        <div class="eq-band"><span class="eq-val" id="eq-val-3">0 dB</span><input type="range" class="eq-range" data-band="3" min="-12" max="12" step="1" value="0" /><span class="eq-freq">3.6 kHz</span></div>
+        <div class="eq-band"><span class="eq-val" id="eq-val-4">0 dB</span><input type="range" class="eq-range" data-band="4" min="-12" max="12" step="1" value="0" /><span class="eq-freq">14 kHz</span></div>
+      </div>
+    </div>
+  </div>
+
   <!-- Toast Notification -->
   <div id="toast" class="toast hidden"></div>
 
-  <audio id="audio-el" preload="none"></audio>
+  <audio id="audio-el" preload="none" crossorigin="anonymous"></audio>
   <script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.18/dist/hls.min.js"></script>
   <script src="/app.js"></script>
 </body>

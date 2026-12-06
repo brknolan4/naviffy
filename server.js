@@ -12,6 +12,7 @@ const SLSKD_USERNAME = process.env.SLSKD_USERNAME || '';
 const SLSKD_PASSWORD = process.env.SLSKD_PASSWORD || '';
 const SLSKD_API_KEY = process.env.SLSKD_API_KEY || '';
 const artworkCache = new Map();
+const lyricsCache = new Map();
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -677,21 +678,27 @@ function postJson(targetUrl, payload, extraHeaders = {}, timeoutMs = 6000) {
   });
 }
 
-async function triggerSlskdSearch(baseUrl, query) {
-  const base = String(baseUrl || DEFAULT_SLSKD_URL || '').trim().replace(/\/+$/, '');
-  if (!base) return { started: false, url: '' };
-
-  const headers = {};
+async function getSlskdAuthHeaders(base) {
   if (SLSKD_API_KEY) {
-    headers['X-API-Key'] = SLSKD_API_KEY;
-  } else if (SLSKD_USERNAME && SLSKD_PASSWORD) {
+    return { 'X-API-Key': SLSKD_API_KEY };
+  }
+  if (SLSKD_USERNAME && SLSKD_PASSWORD) {
     const session = await postJson(`${base}/api/v0/session`, {
       username: SLSKD_USERNAME,
       password: SLSKD_PASSWORD
     });
     if (!session?.token) throw new Error('No token returned by slskd');
-    headers['Authorization'] = `Bearer ${session.token}`;
-  } else {
+    return { Authorization: `Bearer ${session.token}` };
+  }
+  return null;
+}
+
+async function triggerSlskdSearch(baseUrl, query) {
+  const base = String(baseUrl || DEFAULT_SLSKD_URL || '').trim().replace(/\/+$/, '');
+  if (!base) return { started: false, url: '' };
+
+  const headers = await getSlskdAuthHeaders(base);
+  if (!headers) {
     return { started: false, url: `${base}/searches` };
   }
 
@@ -702,6 +709,126 @@ async function triggerSlskdSearch(baseUrl, query) {
     id,
     url: id ? `${base}/searches/${encodeURIComponent(id)}` : `${base}/searches`
   };
+}
+
+async function fetchSlskdSearchResponses(baseUrl, searchId) {
+  const base = String(baseUrl || DEFAULT_SLSKD_URL || '').trim().replace(/\/+$/, '');
+  if (!base || !searchId) return { results: [] };
+  const headers = await getSlskdAuthHeaders(base);
+  if (!headers) return { results: [], error: 'slskd credentials not configured' };
+
+  const parsed = new URL(`${base}/api/v0/searches/${encodeURIComponent(searchId)}/responses`);
+  const client = parsed.protocol === 'https:' ? https : http;
+  const responses = await new Promise((resolve, reject) => {
+    const req = client.request(
+      parsed,
+      { method: 'GET', headers: { Accept: 'application/json', ...headers } },
+      (res) => {
+        let raw = '';
+        res.on('data', (c) => (raw += c.toString('utf8')));
+        res.on('end', () => {
+          if (res.statusCode < 200 || res.statusCode >= 300) return reject(new Error(`HTTP ${res.statusCode}`));
+          try {
+            resolve(raw ? JSON.parse(raw) : []);
+          } catch {
+            resolve([]);
+          }
+        });
+      }
+    );
+    req.setTimeout(6000, () => {
+      req.destroy();
+      reject(new Error('Request timed out'));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+
+  const AUDIO_RE = /\.(flac|mp3|m4a|aac)$/i;
+  const flat = [];
+  for (const resp of Array.isArray(responses) ? responses : []) {
+    const freeSlot = Boolean(resp.hasFreeUploadSlot);
+    const qLen = Number(resp.queueLength || 0);
+    const speed = Number(resp.uploadSpeed || 0);
+    for (const file of resp.files || []) {
+      const fn = String(file.filename || '');
+      if (!AUDIO_RE.test(fn)) continue;
+      const ext = (fn.match(/\.([^.]+)$/)?.[1] || '').toUpperCase();
+      const shortName = fn.split(/[\\/]/).pop() || fn;
+      flat.push({
+        username: resp.username,
+        filename: fn,
+        shortName,
+        size: Number(file.size || 0),
+        bitRate: Number(file.bitRate || 0),
+        ext,
+        hasFreeUploadSlot: freeSlot,
+        queueLength: qLen,
+        uploadSpeed: speed
+      });
+    }
+  }
+
+  flat.sort((a, b) => {
+    if (a.hasFreeUploadSlot !== b.hasFreeUploadSlot) return a.hasFreeUploadSlot ? -1 : 1;
+    if (a.queueLength !== b.queueLength) return a.queueLength - b.queueLength;
+    const fmtScore = (x) => (x.ext === 'FLAC' ? 3 : x.bitRate >= 256 ? 2 : 1);
+    if (fmtScore(a) !== fmtScore(b)) return fmtScore(b) - fmtScore(a);
+    return b.uploadSpeed - a.uploadSpeed;
+  });
+
+  return { results: flat.slice(0, 25) };
+}
+
+async function enqueueSlskdDownload(baseUrl, username, filename, size) {
+  const base = String(baseUrl || DEFAULT_SLSKD_URL || '').trim().replace(/\/+$/, '');
+  if (!base) throw new Error('No slskd URL configured');
+  const headers = await getSlskdAuthHeaders(base);
+  if (!headers) throw new Error('slskd credentials not configured');
+  await postJson(
+    `${base}/api/v0/transfers/downloads/${encodeURIComponent(username)}`,
+    [{ filename, size: Number(size || 0) }],
+    headers
+  );
+  return { queued: true };
+}
+
+async function fetchLyrics(artist, title, album = '', duration = 0) {
+  const a = String(artist || '').trim();
+  const t = String(title || '').trim();
+  if (!t) return { syncedLyrics: null, plainLyrics: null };
+
+  const cacheKey = `${a}::${t}`.toLowerCase();
+  if (lyricsCache.has(cacheKey)) return lyricsCache.get(cacheKey);
+
+  let result = { syncedLyrics: null, plainLyrics: null };
+  try {
+    if (a) {
+      const p = new URLSearchParams({ artist_name: a, track_name: t });
+      if (album) p.set('album_name', album);
+      if (duration > 0) p.set('duration', String(Math.round(duration)));
+      const exact = await fetchJson(`https://lrclib.net/api/get?${p.toString()}`, 5000).catch(() => null);
+      if (exact && (exact.syncedLyrics || exact.plainLyrics)) {
+        result = { syncedLyrics: exact.syncedLyrics || null, plainLyrics: exact.plainLyrics || null };
+      }
+    }
+    if (!result.syncedLyrics && !result.plainLyrics) {
+      const q = new URLSearchParams({ q: [a, t].filter(Boolean).join(' ') });
+      const list = await fetchJson(`https://lrclib.net/api/search?${q.toString()}`, 5000).catch(() => []);
+      const hit = Array.isArray(list) ? list.find((x) => x.syncedLyrics || x.plainLyrics) : null;
+      if (hit) {
+        result = { syncedLyrics: hit.syncedLyrics || null, plainLyrics: hit.plainLyrics || null };
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  if (lyricsCache.size >= 150) {
+    lyricsCache.delete(lyricsCache.keys().next().value);
+  }
+  lyricsCache.set(cacheKey, result);
+  return result;
 }
 
 function serveStatic(reqPath, res) {
@@ -823,6 +950,39 @@ const server = http.createServer(async (req, res) => {
     } catch (err) {
       return sendJson(res, 502, { started: false, error: err.message });
     }
+  }
+
+  // Fetch responses for an active slskd search
+  if (pathname.startsWith('/api/slskd-search/') && pathname.endsWith('/responses') && req.method === 'GET') {
+    const searchId = decodeURIComponent(pathname.slice('/api/slskd-search/'.length, -'/responses'.length));
+    const slskdUrl = urlObj.searchParams.get('slskdUrl') || '';
+    try {
+      const data = await fetchSlskdSearchResponses(slskdUrl, searchId);
+      return sendJson(res, 200, data);
+    } catch (err) {
+      return sendJson(res, 502, { results: [], error: err.message });
+    }
+  }
+
+  // Enqueue a download directly in slskd
+  if (pathname === '/api/slskd-download' && req.method === 'POST') {
+    try {
+      const body = await readJsonBody(req);
+      const result = await enqueueSlskdDownload(body.slskdUrl, body.username, body.filename, body.size);
+      return sendJson(res, 200, result);
+    } catch (err) {
+      return sendJson(res, 502, { queued: false, error: err.message });
+    }
+  }
+
+  // Fetch synced/plain lyrics via lrclib.net
+  if (pathname === '/api/lyrics' && req.method === 'GET') {
+    const artist = urlObj.searchParams.get('artist') || '';
+    const title = urlObj.searchParams.get('title') || '';
+    const album = urlObj.searchParams.get('album') || '';
+    const duration = Number(urlObj.searchParams.get('duration') || 0);
+    const data = await fetchLyrics(artist, title, album, duration);
+    return sendJson(res, 200, data);
   }
 
   // Static PWA assets

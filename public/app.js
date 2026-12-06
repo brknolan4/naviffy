@@ -5,6 +5,40 @@
   const RECENT_RADIOS_KEY = 'navify_recent_radios_v1';
   const RADIO_HISTORY_KEY = 'navify_radio_history_v1';
   const STATION_PREFS_KEY = 'navify_station_prefs_v1';
+  const EQ_KEY = 'navify_eq_v1';
+  const OFFLINE_SONGS_KEY = 'navify_offline_songs_v1';
+  const OFFLINE_AUDIO_CACHE = 'navify-offline-audio-v1';
+
+  const EQ_FREQS = [60, 230, 910, 3600, 14000];
+  const EQ_PRESETS = {
+    flat: [0, 0, 0, 0, 0],
+    rock: [5, 3, -1, 3, 5],
+    bass: [7, 4, 0, -1, 0],
+    acoustic: [3, 2, 1, 3, 2],
+    vocal: [-2, 1, 5, 4, 1],
+    night: [-4, 1, 2, 0, -3]
+  };
+
+  function loadEqState() {
+    try {
+      const saved = JSON.parse(localStorage.getItem(EQ_KEY) || '{}');
+      if (Array.isArray(saved.bands) && saved.bands.length === 5) {
+        return { preset: saved.preset || 'custom', bands: saved.bands.map(Number) };
+      }
+    } catch {
+      // ignore
+    }
+    return { preset: 'flat', bands: [0, 0, 0, 0, 0] };
+  }
+
+  function loadOfflineSongs() {
+    try {
+      const obj = JSON.parse(localStorage.getItem(OFFLINE_SONGS_KEY) || '{}');
+      return obj && typeof obj === 'object' ? obj : {};
+    } catch {
+      return {};
+    }
+  }
 
   const DEFAULT_STATION_PREF = {
     mode: 'auto',
@@ -179,7 +213,15 @@
     recentRadioIds: loadRecentRadios(),
     radioHistory: loadRadioHistory(),
     stationPrefs: loadStationPrefs(),
-    reconnectTimer: null
+    reconnectTimer: null,
+    eq: loadEqState(),
+    audioCtx: null,
+    eqFilters: [],
+    lyricsOpen: false,
+    lyricsKey: '',
+    syncedLines: [],
+    offlineSongs: loadOfflineSongs(),
+    slskPollTimer: null
   };
 
   // DOM helpers
@@ -533,45 +575,130 @@
     return (state.settings?.slskdUrl || state.defaultSlskdUrl || '').trim().replace(/\/+$/, '');
   }
 
-  async function openInSoulseek(artist, title) {
+  function openInSoulseek(artist, title) {
     const query = artist ? `${artist} - ${title}` : title;
     if (!query) return;
-    try {
-      await navigator.clipboard.writeText(query);
-    } catch {
-      // ignore clipboard errors
-    }
+    navigator.clipboard?.writeText(query).catch(() => {});
+
     const base = getEffectiveSlskdUrl();
     if (!base) {
-      showToast(`Copied "${query}" — set your Soulseek URL in Settings to open directly`);
+      showToast(`Copied "${query}" — set your Soulseek URL in Settings`);
       return;
     }
 
-    // Open tab immediately on user click so Safari/iOS popup blockers allow it
-    const win = window.open('about:blank', '_blank');
-    try {
-      const res = await fetch('/api/slskd-search', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ query, slskdUrl: base })
-      });
-      const data = await res.json();
-      const targetUrl = data?.url || `${base}/searches`;
-      if (win) win.location.href = targetUrl;
-      else window.open(targetUrl, '_blank', 'noopener');
+    clearInterval(state.slskPollTimer);
+    $('slsk-modal-title').textContent = `Soulseek: ${query}`;
+    $('slsk-modal-sub').textContent = 'Starting search on slskd...';
+    $('slsk-open-external').classList.add('hidden');
+    $('slsk-results').innerHTML = '<div class="radio-dir-empty">Querying Soulseek peers...</div>';
+    $('slsk-modal').classList.remove('hidden');
 
-      if (data?.started) {
-        showToast(`Searching Soulseek for "${query}"!`);
-      } else {
-        showToast(`Copied "${query}" — paste into Soulseek search`);
+    (async () => {
+      try {
+        const res = await fetch('/api/slskd-search', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ query, slskdUrl: base })
+        });
+        const data = await res.json();
+        if (data?.url) {
+          $('slsk-open-external').href = data.url;
+          $('slsk-open-external').classList.remove('hidden');
+        }
+        if (!data?.started || !data?.id) {
+          $('slsk-modal-sub').textContent = 'Could not auto-search via API — click Open slskd ↗';
+          $('slsk-results').innerHTML = `<div class="radio-dir-empty">Copied "${escapeHtml(query)}" to clipboard. Open slskd to paste &amp; search.</div>`;
+          return;
+        }
+
+        const searchId = data.id;
+        let polls = 0;
+        const pollResponses = async () => {
+          polls += 1;
+          try {
+            const r = await fetch(`/api/slskd-search/${encodeURIComponent(searchId)}/responses?slskdUrl=${encodeURIComponent(base)}`);
+            const payload = await r.json();
+            const items = payload.results || [];
+            if (items.length) {
+              $('slsk-modal-sub').textContent = `${items.length} matches found (free slots first)`;
+              renderSlskResults(items, base);
+            } else if (polls >= 6) {
+              $('slsk-modal-sub').textContent = 'No instant matches yet — try Open slskd ↗';
+              $('slsk-results').innerHTML = '<div class="radio-dir-empty">No peer matches arrived yet. You can check full results in slskd.</div>';
+            }
+          } catch {
+            // ignore transient poll errors
+          }
+          if (polls >= 6) {
+            clearInterval(state.slskPollTimer);
+            state.slskPollTimer = null;
+          }
+        };
+
+        setTimeout(pollResponses, 1400);
+        state.slskPollTimer = setInterval(pollResponses, 1600);
+      } catch (err) {
+        $('slsk-modal-sub').textContent = 'Search error';
+        $('slsk-results').innerHTML = `<div class="radio-dir-empty">Error: ${escapeHtml(err.message)}</div>`;
       }
-    } catch {
-      const fallbackUrl = `${base}/searches`;
-      if (win) win.location.href = fallbackUrl;
-      else window.open(fallbackUrl, '_blank', 'noopener');
-      showToast(`Copied "${query}" — paste into Soulseek search`);
-    }
+    })();
   }
+
+  function renderSlskResults(items, base) {
+    const out = $('slsk-results');
+    out.innerHTML = '';
+    items.forEach((item) => {
+      const mb = item.size ? `${(item.size / (1024 * 1024)).toFixed(1)} MB` : '';
+      const br = item.bitRate ? `${item.bitRate}k` : '';
+      const slotLabel = item.hasFreeUploadSlot ? 'Free slot' : `Queue: ${item.queueLength}`;
+      const row = document.createElement('div');
+      row.className = 'radio-dir-item';
+      row.innerHTML = `
+        <div class="radio-dir-info">
+          <div class="radio-dir-name">${escapeHtml(item.shortName)}</div>
+          <div class="radio-dir-meta">${escapeHtml([item.ext, br, mb, slotLabel, item.username].filter(Boolean).join(' • '))}</div>
+        </div>
+        <button type="button" class="radio-dir-add">Download</button>
+      `;
+      const btn = row.querySelector('.radio-dir-add');
+      btn.addEventListener('click', async () => {
+        btn.disabled = true;
+        btn.textContent = 'Queuing...';
+        try {
+          const r = await fetch('/api/slskd-download', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              slskdUrl: base,
+              username: item.username,
+              filename: item.filename,
+              size: item.size
+            })
+          });
+          const res = await r.json();
+          if (!r.ok || !res.queued) throw new Error(res.error || 'Download failed');
+          btn.textContent = 'Downloading ✓';
+          showToast(`Downloading ${item.shortName} — Navify will auto-sync!`);
+        } catch (err) {
+          btn.disabled = false;
+          btn.textContent = 'Download';
+          showToast(`Download error: ${err.message}`);
+        }
+      });
+      out.appendChild(row);
+    });
+  }
+
+  $('slsk-modal-close').addEventListener('click', () => {
+    clearInterval(state.slskPollTimer);
+    $('slsk-modal').classList.add('hidden');
+  });
+  $('slsk-modal').addEventListener('click', (e) => {
+    if (e.target.id === 'slsk-modal') {
+      clearInterval(state.slskPollTimer);
+      $('slsk-modal').classList.add('hidden');
+    }
+  });
 
   async function fetchRadioTrackArtwork(stationId, artist, title) {
     if (!title) return;
@@ -919,6 +1046,7 @@
     $('np-progress-wrap').style.visibility = isRadio ? 'hidden' : 'visible';
 
     syncActiveRadioCards();
+    if (state.lyricsOpen) loadCurrentLyrics();
   }
 
   function updateMediaSession() {
@@ -958,6 +1086,7 @@
     $('time-total').textContent = formatTime(dur);
     $('np-time-current').textContent = formatTime(cur);
     $('np-time-total').textContent = formatTime(dur);
+    highlightSyncedLyric(cur);
   });
 
   // Player controls
@@ -1021,15 +1150,262 @@
     navigate('queue');
   });
 
-  // Open full-screen mobile Now Playing sheet
+  // Open full-screen Now Playing sheet (Desktop & Mobile!)
   $('player-now-trigger').addEventListener('click', () => {
-    if (window.innerWidth <= 820 && state.currentItem) {
+    if (state.currentItem) {
       $('now-playing-sheet').classList.remove('hidden');
+      if (state.lyricsOpen) loadCurrentLyrics();
     }
   });
   $('np-close-btn').addEventListener('click', () => {
     $('now-playing-sheet').classList.add('hidden');
   });
+
+  // --- Live Synced / Plain Lyrics ---
+  function parseSyncedLrc(lrc) {
+    const lines = [];
+    for (const raw of String(lrc || '').split(/\r?\n/)) {
+      const m = raw.match(/^\[(\d+):(\d+(?:\.\d+)?)\]\s*(.*)$/);
+      if (m) {
+        const sec = Number(m[1]) * 60 + Number(m[2]);
+        lines.push({ time: sec, text: m[3] || '♪' });
+      }
+    }
+    return lines;
+  }
+
+  async function loadCurrentLyrics() {
+    const box = $('np-lyrics-content');
+    if (!box || !state.currentItem) return;
+    const isRadio = state.currentItem.type === 'radio';
+    const artist = isRadio ? (state.radioNowPlaying?.artist || '') : (state.currentItem.artist || '');
+    const title = isRadio ? (state.radioNowPlaying?.title || '') : (state.currentItem.title || '');
+    const album = isRadio ? (state.radioNowPlaying?.album || '') : (state.currentItem.album || '');
+    const duration = isRadio ? 0 : (state.currentItem.duration || 0);
+
+    if (!title) {
+      state.lyricsKey = '';
+      state.syncedLines = [];
+      box.innerHTML = '<div style="opacity:0.65">Waiting for track title...</div>';
+      return;
+    }
+
+    const key = `${artist}::${title}`.toLowerCase();
+    if (key === state.lyricsKey) return;
+    state.lyricsKey = key;
+    state.syncedLines = [];
+    box.innerHTML = '<div style="opacity:0.65">Searching lyrics...</div>';
+
+    try {
+      const p = new URLSearchParams({ artist, title, album, duration: String(duration) });
+      const data = await fetch(`/api/lyrics?${p.toString()}`).then((r) => r.json());
+      if (state.lyricsKey !== key) return;
+
+      if (!isRadio && data.syncedLyrics) {
+        const parsed = parseSyncedLrc(data.syncedLyrics);
+        if (parsed.length) {
+          state.syncedLines = parsed;
+          box.innerHTML = '';
+          parsed.forEach((line, i) => {
+            const div = document.createElement('div');
+            div.className = 'lyric-line';
+            div.dataset.idx = String(i);
+            div.textContent = line.text;
+            box.appendChild(div);
+          });
+          highlightSyncedLyric(audio.currentTime || 0);
+          return;
+        }
+      }
+      if (data.plainLyrics || data.syncedLyrics) {
+        const clean = (data.plainLyrics || data.syncedLyrics).replace(/\[\d+:\d+(?:\.\d+)?\]\s*/g, '');
+        box.textContent = clean;
+      } else {
+        box.innerHTML = `<div style="opacity:0.65">No lyrics found for "${escapeHtml(title)}".</div>`;
+      }
+    } catch {
+      box.innerHTML = '<div style="opacity:0.65">Could not load lyrics right now.</div>';
+    }
+  }
+
+  function highlightSyncedLyric(currentSec) {
+    if (!state.lyricsOpen || !state.syncedLines.length) return;
+    let activeIdx = -1;
+    for (let i = 0; i < state.syncedLines.length; i++) {
+      if (currentSec >= state.syncedLines[i].time) activeIdx = i;
+      else break;
+    }
+    const container = $('np-lyrics-content');
+    if (!container) return;
+    const prev = container.querySelector('.lyric-line.active');
+    if (prev && Number(prev.dataset.idx) === activeIdx) return;
+    if (prev) prev.classList.remove('active');
+    if (activeIdx >= 0) {
+      const nextEl = container.querySelector(`.lyric-line[data-idx="${activeIdx}"]`);
+      if (nextEl) {
+        nextEl.classList.add('active');
+        nextEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    }
+  }
+
+  $('np-lyrics-btn').addEventListener('click', () => {
+    state.lyricsOpen = !state.lyricsOpen;
+    $('np-lyrics-btn').classList.toggle('active', state.lyricsOpen);
+    $('np-lyrics-panel').classList.toggle('hidden', !state.lyricsOpen);
+    $('np-body').classList.toggle('show-lyrics', state.lyricsOpen);
+    if (state.lyricsOpen) {
+      state.lyricsKey = '';
+      loadCurrentLyrics();
+    }
+  });
+
+  // --- 5-Band Web Audio Equalizer ---
+  function ensureAudioEqGraph() {
+    if (state.audioCtx) {
+      if (state.audioCtx.state === 'suspended') state.audioCtx.resume().catch(() => {});
+      return;
+    }
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!Ctx) return;
+    try {
+      const ctx = new Ctx();
+      const source = ctx.createMediaElementSource(audio);
+      const filters = EQ_FREQS.map((freq, i) => {
+        const f = ctx.createBiquadFilter();
+        f.type = i === 0 ? 'lowshelf' : i === EQ_FREQS.length - 1 ? 'highshelf' : 'peaking';
+        f.frequency.value = freq;
+        f.Q.value = 1.0;
+        f.gain.value = state.eq.bands[i] || 0;
+        return f;
+      });
+      source.connect(filters[0]);
+      for (let i = 0; i < filters.length - 1; i++) filters[i].connect(filters[i + 1]);
+      filters[filters.length - 1].connect(ctx.destination);
+      state.audioCtx = ctx;
+      state.eqFilters = filters;
+    } catch {
+      // ignore if browser restricts Web Audio on this stream
+    }
+  }
+
+  function applyEqBands(bands, preset = 'custom') {
+    state.eq = { preset, bands: bands.slice() };
+    localStorage.setItem(EQ_KEY, JSON.stringify(state.eq));
+    const isNonFlat = bands.some((b) => b !== 0);
+    if (isNonFlat || state.audioCtx) {
+      ensureAudioEqGraph();
+      state.eqFilters.forEach((f, i) => {
+        f.gain.value = bands[i] || 0;
+      });
+    }
+    renderEqModalState();
+  }
+
+  function renderEqModalState() {
+    const isNonFlat = state.eq.bands.some((b) => b !== 0);
+    $('btn-eq')?.classList.toggle('active', isNonFlat);
+    $('np-eq-btn')?.classList.toggle('active', isNonFlat);
+    document.querySelectorAll('#eq-presets .genre-chip').forEach((c) => {
+      c.classList.toggle('active', c.dataset.preset === state.eq.preset);
+    });
+    document.querySelectorAll('#eq-sliders .eq-range').forEach((inp) => {
+      const idx = Number(inp.dataset.band);
+      const v = state.eq.bands[idx] || 0;
+      inp.value = String(v);
+      const lbl = $(`eq-val-${idx}`);
+      if (lbl) lbl.textContent = `${v > 0 ? '+' : ''}${v} dB`;
+    });
+  }
+
+  function openEqModal() {
+    renderEqModalState();
+    $('eq-modal').classList.remove('hidden');
+  }
+
+  $('btn-eq').addEventListener('click', openEqModal);
+  $('np-eq-btn').addEventListener('click', openEqModal);
+  $('eq-modal-close').addEventListener('click', () => $('eq-modal').classList.add('hidden'));
+  $('eq-modal').addEventListener('click', (e) => {
+    if (e.target.id === 'eq-modal') $('eq-modal').classList.add('hidden');
+  });
+
+  document.querySelectorAll('#eq-presets .genre-chip').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const preset = btn.dataset.preset;
+      if (EQ_PRESETS[preset]) {
+        applyEqBands(EQ_PRESETS[preset], preset);
+        showToast(`EQ: ${btn.textContent}`);
+      }
+    });
+  });
+
+  document.querySelectorAll('#eq-sliders .eq-range').forEach((inp) => {
+    inp.addEventListener('input', () => {
+      const idx = Number(inp.dataset.band);
+      const next = state.eq.bands.slice();
+      next[idx] = Number(inp.value);
+      applyEqBands(next, 'custom');
+    });
+  });
+
+  // --- Offline / Flight Mode Track Caching ---
+  async function cacheSongsOffline(songs, btnEl = null) {
+    if (!('caches' in window)) {
+      showToast('Offline caching is not supported in this browser');
+      return;
+    }
+    if (!songs || !songs.length) return;
+    if (btnEl) {
+      btnEl.disabled = true;
+      btnEl.textContent = `Caching 0/${songs.length}...`;
+    }
+    try {
+      const cache = await caches.open(OFFLINE_AUDIO_CACHE);
+      let done = 0;
+      for (const song of songs) {
+        const key = `/offline-audio/${encodeURIComponent(song.id)}`;
+        const existing = await cache.match(key);
+        if (!existing) {
+          const res = await fetch(songStreamUrl(song.id));
+          if (res.ok) {
+            await cache.put(key, res);
+          }
+        }
+        state.offlineSongs[String(song.id)] = {
+          id: song.id,
+          title: song.title,
+          artist: song.artist || '',
+          album: song.album || '',
+          duration: song.duration || 0,
+          coverArt: song.coverArt || ''
+        };
+        done += 1;
+        if (btnEl) btnEl.textContent = `Caching ${done}/${songs.length}...`;
+      }
+      localStorage.setItem(OFFLINE_SONGS_KEY, JSON.stringify(state.offlineSongs));
+      showToast(`Saved ${done} tracks for offline listening!`);
+      if (btnEl) {
+        btnEl.disabled = false;
+        btnEl.textContent = '✓ Saved Offline';
+      }
+    } catch (err) {
+      showToast(`Offline cache failed: ${err.message}`);
+      if (btnEl) {
+        btnEl.disabled = false;
+        btnEl.textContent = '↓ Save Offline';
+      }
+    }
+  }
+
+  async function clearOfflineAudioCache() {
+    if ('caches' in window) {
+      await caches.delete(OFFLINE_AUDIO_CACHE);
+    }
+    state.offlineSongs = {};
+    localStorage.removeItem(OFFLINE_SONGS_KEY);
+    showToast('Offline track cache cleared');
+  }
 
   // --- Shared UI Builders ---
   function createAlbumCard(album) {
@@ -1796,6 +2172,16 @@
           </div>
           <div class="settings-row">
             <div>
+              <div class="settings-label">Offline / Flight Mode Cache</div>
+              <div class="settings-desc">${Object.keys(state.offlineSongs).length} tracks cached for offline playback</div>
+            </div>
+            <div style="display:flex;gap:6px">
+              <button id="settings-play-offline" class="btn-ghost-sm">Play</button>
+              <button id="settings-clear-offline" class="btn-ghost-sm">Clear</button>
+            </div>
+          </div>
+          <div class="settings-row">
+            <div>
               <div class="settings-label">Heard on Radio History</div>
               <div class="settings-desc">${state.radioHistory.length} tracks saved locally</div>
             </div>
@@ -1870,6 +2256,21 @@
     $('setting-quickpicks').addEventListener('change', (e) => {
       saveSettings({ showQuickPicks: e.target.value === 'true' });
       showToast('Home layout updated');
+    });
+
+    $('settings-play-offline').addEventListener('click', () => {
+      const songs = Object.values(state.offlineSongs);
+      if (!songs.length) {
+        showToast('No tracks cached yet — tap "Save Offline" on Favorites or a Playlist');
+        return;
+      }
+      playSongList(songs, 0);
+      showToast(`Playing ${songs.length} offline tracks`);
+    });
+
+    $('settings-clear-offline').addEventListener('click', async () => {
+      await clearOfflineAudioCache();
+      renderSettings();
     });
 
     $('settings-clear-hist').addEventListener('click', () => {
@@ -2052,7 +2453,14 @@
           body.innerHTML = '<div class="empty-state"><h3>No favorites yet</h3><p>Tap the heart on any song to save it here.</p></div>';
           return;
         }
-        body.innerHTML = '<div class="track-list"></div>';
+        body.innerHTML = `
+          <div class="section-header" style="margin-bottom:12px">
+            <h2>Favorites (${songs.length})</h2>
+            <button id="fav-offline-btn" class="btn-secondary" style="padding:7px 13px;font-size:12px">↓ Save Offline</button>
+          </div>
+          <div class="track-list"></div>
+        `;
+        $('fav-offline-btn').addEventListener('click', (e) => cacheSongsOffline(songs, e.currentTarget));
         songs.forEach((s, i) => body.querySelector('.track-list').appendChild(createTrackRow(s, i, songs)));
       }
     } catch (err) {
@@ -2150,6 +2558,7 @@
             <div class="detail-actions">
               <button id="pl-play-btn" class="btn-primary">Play</button>
               <button id="pl-shuffle-btn" class="btn-secondary">Shuffle</button>
+              <button id="pl-offline-btn" class="btn-secondary">↓ Save Offline</button>
               <button id="pl-rename-btn" class="btn-secondary">Rename</button>
               <button id="pl-delete-btn" class="btn-secondary">Delete</button>
             </div>
@@ -2163,6 +2572,7 @@
         const shuffled = songs.slice().sort(() => Math.random() - 0.5);
         playSongList(shuffled, 0);
       });
+      $('pl-offline-btn').addEventListener('click', (e) => cacheSongsOffline(songs, e.currentTarget));
       $('pl-rename-btn').addEventListener('click', async () => {
         const nextName = prompt('Rename playlist:', pl.name);
         if (!nextName || !nextName.trim() || nextName.trim() === pl.name) return;
@@ -2295,5 +2705,9 @@
     }
   });
 
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register('/sw.js').catch(() => {});
+  }
+  renderEqModalState();
   init();
 })();
