@@ -1993,7 +1993,7 @@
           pSec.className = 'section';
           pSec.innerHTML = `
             <div class="section-header">
-              <h2>Continue Listening</h2>
+              <h2>Continue Listening Podcasts</h2>
               <button class="btn-ghost-sm" id="home-see-podcasts">Podcasts</button>
             </div>
             <div class="pod-continue-grid"></div>
