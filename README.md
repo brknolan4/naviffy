@@ -2,6 +2,8 @@
 
 A lightweight, zero-dependency Progressive Web App (PWA) for **Navidrome** (and Subsonic-compatible music servers) with a modern dark-mode interface for your self-hosted music library and live internet radio stations.
 
+![Navify Home](docs/home-preview.png)
+
 Designed to run effortlessly on a **Raspberry Pi**, home server, or local machine via Docker or Node.js, and install cleanly on **iPhone, Android, macOS, and desktop browsers**.
 
 ## Features
