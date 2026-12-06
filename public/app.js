@@ -4,6 +4,33 @@
   const PINNED_RADIOS_KEY = 'navify_pinned_radios_v1';
   const RECENT_RADIOS_KEY = 'navify_recent_radios_v1';
   const RADIO_HISTORY_KEY = 'navify_radio_history_v1';
+  const STATION_PREFS_KEY = 'navify_station_prefs_v1';
+
+  const DEFAULT_STATION_PREF = {
+    mode: 'auto',
+    volumeTrim: 100,
+    metadataMode: 'global',
+    autoReconnect: true
+  };
+
+  function loadStationPrefs() {
+    try {
+      const obj = JSON.parse(localStorage.getItem(STATION_PREFS_KEY) || '{}');
+      return obj && typeof obj === 'object' ? obj : {};
+    } catch {
+      return {};
+    }
+  }
+
+  function getStationPref(stationId) {
+    const raw = state.stationPrefs[String(stationId)] || {};
+    return { ...DEFAULT_STATION_PREF, ...raw };
+  }
+
+  function saveStationPref(stationId, pref) {
+    state.stationPrefs[String(stationId)] = { ...DEFAULT_STATION_PREF, ...pref };
+    localStorage.setItem(STATION_PREFS_KEY, JSON.stringify(state.stationPrefs));
+  }
 
   const DEFAULT_SETTINGS = {
     maxBitRate: '0', // '0' = Original / Lossless
@@ -147,7 +174,9 @@
     settings: loadSettings(),
     pinnedRadioIds: loadPinnedRadios(),
     recentRadioIds: loadRecentRadios(),
-    radioHistory: loadRadioHistory()
+    radioHistory: loadRadioHistory(),
+    stationPrefs: loadStationPrefs(),
+    reconnectTimer: null
   };
 
   // DOM helpers
@@ -568,64 +597,115 @@
     updateMediaSession();
   }
 
-  function playRadioStation(station) {
+  function applyEffectiveVolume() {
+    const master = parseFloat($('volume-bar').value) || 0.9;
+    if (state.currentItem?.type === 'radio') {
+      const pref = getStationPref(state.currentItem.id);
+      const trim = Math.max(0.3, Math.min(1, Number(pref.volumeTrim || 100) / 100));
+      audio.volume = Math.max(0, Math.min(1, master * trim));
+    } else {
+      audio.volume = master;
+    }
+  }
+
+  function startHlsPlayback(rawUrl, station) {
+    if (audio.canPlayType('application/vnd.apple.mpegurl')) {
+      audio.src = rawUrl;
+      audio.play().catch((err) => showToast(`Stream error: ${err.message}`));
+    } else if (window.Hls && window.Hls.isSupported()) {
+      state.hls = new window.Hls();
+      state.hls.loadSource(rawUrl);
+      state.hls.attachMedia(audio);
+      state.hls.on(window.Hls.Events.MANIFEST_PARSED, () => {
+        audio.play().catch((err) => showToast(`Stream error: ${err.message}`));
+      });
+      state.hls.on(window.Hls.Events.FRAG_PARSING_METADATA, (_, data) => {
+        try {
+          let title = null;
+          let artist = null;
+          for (const sample of data.samples || []) {
+            const str = new TextDecoder('utf-8', { fatal: false }).decode(sample.data || new Uint8Array());
+            const tMatch = str.match(/TIT2.{0,8}?([A-Za-z0-9][^\x00]{1,120})/);
+            const aMatch = str.match(/TPE1.{0,8}?([A-Za-z0-9][^\x00]{1,120})/);
+            if (tMatch) title = tMatch[1].trim();
+            if (aMatch) artist = aMatch[1].trim();
+          }
+          if (title) {
+            state.radioNowPlaying = { title, artist, raw: artist ? `${artist} - ${title}` : title };
+            recordRadioTrack(state.radioNowPlaying, station.name);
+            updatePlayerUI();
+            updateMediaSession();
+          }
+        } catch {
+          // ignore ID3 parse errors
+        }
+      });
+      state.hls.on(window.Hls.Events.ERROR, (_, data) => {
+        if (data.fatal) showToast('Could not load HLS radio stream');
+      });
+    } else {
+      showToast('HLS streams are not supported in this browser');
+    }
+  }
+
+  function playRadioStation(station, overridePref = null) {
+    clearTimeout(state.reconnectTimer);
     state.currentItem = { type: 'radio', ...station };
     state.radioNowPlaying = null;
-    if (station.id) recordRecentRadio(station.id);
+    if (station.id && !String(station.id).startsWith('preview-')) {
+      recordRecentRadio(station.id);
+    }
     destroyHls();
+    applyEffectiveVolume();
 
+    const pref = overridePref || getStationPref(station.id);
     const rawUrl = station.streamUrl;
-    const isHls = /\.m3u8(\?|$)/i.test(rawUrl);
+    const isM3u8 = /\.m3u8(\?|$)/i.test(rawUrl);
+    const mode = pref.mode || 'auto';
 
-    if (isHls) {
-      if (audio.canPlayType('application/vnd.apple.mpegurl')) {
-        // Native HLS support (iPhone Safari / Mac Safari)
-        audio.src = rawUrl;
-        audio.play().catch((err) => showToast(`Stream error: ${err.message}`));
-      } else if (window.Hls && window.Hls.isSupported()) {
-        // HLS.js for Chrome / Firefox / Edge
-        state.hls = new window.Hls();
-        state.hls.loadSource(rawUrl);
-        state.hls.attachMedia(audio);
-        state.hls.on(window.Hls.Events.MANIFEST_PARSED, () => {
-          audio.play().catch((err) => showToast(`Stream error: ${err.message}`));
-        });
-        state.hls.on(window.Hls.Events.FRAG_PARSING_METADATA, (_, data) => {
+    if (mode === 'hls' || (mode === 'auto' && isM3u8)) {
+      startHlsPlayback(rawUrl, station);
+    } else if (mode === 'direct') {
+      audio.src = rawUrl;
+      audio.play().catch((err) => showToast(`Direct stream error: ${err.message}`));
+    } else {
+      // Proxy through Pi server (auto-unwraps .pls/.m3u & avoids CORS/mixed-content blocks)
+      audio.src = `/api/radio-proxy?url=${encodeURIComponent(rawUrl)}`;
+      audio.play().catch(async (err) => {
+        if (mode === 'auto' && state.currentItem?.id === station.id) {
+          // Auto-probe fallback: if upstream is actually HLS or prefers direct, retry seamlessly
           try {
-            let title = null;
-            let artist = null;
-            for (const sample of data.samples || []) {
-              const str = new TextDecoder('utf-8', { fatal: false }).decode(sample.data || new Uint8Array());
-              const tMatch = str.match(/TIT2.{0,8}?([A-Za-z0-9][^\x00]{1,120})/);
-              const aMatch = str.match(/TPE1.{0,8}?([A-Za-z0-9][^\x00]{1,120})/);
-              if (tMatch) title = tMatch[1].trim();
-              if (aMatch) artist = aMatch[1].trim();
-            }
-            if (title) {
-              state.radioNowPlaying = { title, artist, raw: artist ? `${artist} - ${title}` : title };
-              recordRadioTrack(state.radioNowPlaying, station.name);
-              updatePlayerUI();
-              updateMediaSession();
+            const probe = await fetch(`/api/radio-probe?url=${encodeURIComponent(rawUrl)}`).then((r) => r.json());
+            if (state.currentItem?.id !== station.id) return;
+            if (probe.isHls) {
+              startHlsPlayback(probe.finalUrl || rawUrl, station);
+              return;
             }
           } catch {
-            // ignore ID3 parse errors
+            // fall through
           }
-        });
-        state.hls.on(window.Hls.Events.ERROR, (_, data) => {
-          if (data.fatal) showToast('Could not load HLS radio stream');
-        });
-      } else {
-        showToast('HLS streams are not supported in this browser');
-      }
-    } else {
-      // Proxy through Pi server to avoid CORS or HTTP-on-HTTPS mixed-content blocks
-      audio.src = `/api/radio-proxy?url=${encodeURIComponent(rawUrl)}`;
-      audio.play().catch((err) => showToast(`Stream error: ${err.message}`));
+        }
+        showToast(`Stream error: ${err.message}`);
+      });
     }
 
     updatePlayerUI();
     updateMediaSession();
-    startRadioMetadataPolling(station);
+
+    const metaMode = pref.metadataMode || 'global';
+    if (metaMode === 'off') {
+      stopRadioMetadataPolling();
+    } else if (metaMode === 'on') {
+      stopRadioMetadataPolling();
+      fetchRadioNowPlaying(station);
+      state.radioMetaTimer = setInterval(() => {
+        if (!audio.paused && state.currentItem?.type === 'radio' && state.currentItem.id === station.id) {
+          fetchRadioNowPlaying(station);
+        }
+      }, Math.max(10, Number(state.settings?.radioMetaIntervalSec || 12)) * 1000);
+    } else {
+      startRadioMetadataPolling(station);
+    }
   }
 
   function togglePlayPause() {
@@ -826,8 +906,22 @@
   $('np-seek-bar').addEventListener('input', (e) => {
     if (audio.duration) audio.currentTime = (e.target.value / 100) * audio.duration;
   });
-  $('volume-bar').addEventListener('input', (e) => {
-    audio.volume = parseFloat(e.target.value);
+  $('volume-bar').addEventListener('input', () => {
+    applyEffectiveVolume();
+  });
+
+  // Auto-reconnect dropped live radio streams when enabled
+  audio.addEventListener('error', () => {
+    if (state.currentItem?.type !== 'radio') return;
+    const pref = getStationPref(state.currentItem.id);
+    if (!pref.autoReconnect) return;
+    clearTimeout(state.reconnectTimer);
+    const target = state.currentItem;
+    state.reconnectTimer = setTimeout(() => {
+      if (state.currentItem?.type === 'radio' && state.currentItem.id === target.id && audio.paused) {
+        playRadioStation(target);
+      }
+    }, 3500);
   });
 
   $('btn-queue').addEventListener('click', () => navigate('queue'));
@@ -995,6 +1089,9 @@
           <button class="radio-pin-btn${isPinned ? ' pinned' : ''}" title="${isPinned ? 'Unpin station' : 'Pin station to top'}" aria-label="Pin station">
             <svg viewBox="0 0 24 24"><path d="M12 17.27L18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z"/></svg>
           </button>
+          <button class="radio-edit-btn" title="Edit station & technical settings" aria-label="Edit station">
+            <svg viewBox="0 0 24 24"><path d="M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25zM20.71 7.04a1 1 0 000-1.41l-2.34-2.34a1 1 0 00-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83z"/></svg>
+          </button>
           <button class="radio-delete-btn" title="Remove station" aria-label="Remove station">
             <svg viewBox="0 0 24 24"><path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
           </button>
@@ -1010,6 +1107,10 @@
     card.querySelector('.radio-pin-btn').addEventListener('click', (e) => {
       e.stopPropagation();
       togglePinRadio(station.id);
+    });
+    card.querySelector('.radio-edit-btn').addEventListener('click', (e) => {
+      e.stopPropagation();
+      openEditRadioModal(station);
     });
     card.querySelector('.radio-delete-btn').addEventListener('click', async (e) => {
       e.stopPropagation();
@@ -1267,11 +1368,19 @@
         const addBtn = item.querySelector('.radio-dir-add');
         addBtn.addEventListener('click', async () => {
           addBtn.disabled = true;
-          addBtn.textContent = 'Adding...';
+          addBtn.textContent = 'Verifying...';
           try {
+            const probe = await fetch(`/api/radio-probe?url=${encodeURIComponent(st.streamUrl)}`).then((r) => r.json());
+            if (!probe.playable) {
+              addBtn.disabled = false;
+              addBtn.textContent = '+ Add';
+              showToast(`Stream unavailable (${probe.error || probe.contentType || 'unsupported'})`);
+              return;
+            }
+            addBtn.textContent = 'Adding...';
             await api('createInternetRadioStation', {
               name: st.name,
-              streamUrl: st.streamUrl,
+              streamUrl: probe.finalUrl || st.streamUrl,
               homepageUrl: st.homepageUrl || ''
             });
             addBtn.textContent = 'Added ✓';
@@ -1317,6 +1426,120 @@
       showToast(`Added ${name}`);
       await loadRadios();
       renderRadio();
+    } catch (err) {
+      errEl.textContent = err.message;
+      errEl.classList.remove('hidden');
+    }
+  });
+
+  // Edit Radio Station Modal handlers
+  function openEditRadioModal(station) {
+    const pref = getStationPref(station.id);
+    $('edit-radio-id').value = station.id;
+    $('edit-radio-name').value = station.name || '';
+    $('edit-radio-url').value = station.streamUrl || '';
+    $('edit-radio-home').value = station.homePageUrl || station.homepageUrl || '';
+    $('edit-radio-mode').value = pref.mode || 'auto';
+    $('edit-radio-vol').value = String(pref.volumeTrim ?? 100);
+    $('edit-radio-vol-val').textContent = `${pref.volumeTrim ?? 100}%`;
+    $('edit-radio-meta').value = pref.metadataMode || 'global';
+    $('edit-radio-reconnect').value = pref.autoReconnect === false ? 'false' : 'true';
+    $('edit-radio-probe-result').classList.add('hidden');
+    $('radio-edit-error').classList.add('hidden');
+    $('radio-edit-modal').classList.remove('hidden');
+  }
+
+  $('edit-radio-vol').addEventListener('input', (e) => {
+    $('edit-radio-vol-val').textContent = `${e.target.value}%`;
+  });
+
+  $('radio-edit-close').addEventListener('click', () => $('radio-edit-modal').classList.add('hidden'));
+  $('radio-edit-modal').addEventListener('click', (e) => {
+    if (e.target.id === 'radio-edit-modal') $('radio-edit-modal').classList.add('hidden');
+  });
+
+  $('edit-radio-probe-btn').addEventListener('click', async () => {
+    const url = $('edit-radio-url').value.trim();
+    const box = $('edit-radio-probe-result');
+    if (!url) return;
+    box.classList.remove('hidden', 'error');
+    box.textContent = 'Inspecting stream...';
+    try {
+      const info = await fetch(`/api/radio-probe?url=${encodeURIComponent(url)}`).then((r) => r.json());
+      if (info.playable) {
+        const parts = [
+          `Playable (HTTP ${info.status})`,
+          info.isHls ? 'HLS (.m3u8)' : info.contentType,
+          info.bitrate ? `${info.bitrate} kbps` : null,
+          `ICY Song Tags: ${info.icyMetadata ? 'Yes' : 'No'}`
+        ].filter(Boolean);
+        box.classList.remove('error');
+        box.innerHTML = escapeHtml(parts.join(' • '));
+        if (info.finalUrl && info.finalUrl !== url) {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'btn-ghost-sm';
+          btn.style.marginLeft = '8px';
+          btn.textContent = 'Use resolved URL';
+          btn.addEventListener('click', () => {
+            $('edit-radio-url').value = info.finalUrl;
+            showToast('Updated to resolved stream URL');
+          });
+          box.appendChild(btn);
+        }
+      } else {
+        box.classList.add('error');
+        box.textContent = `Not playable: ${info.error || `HTTP ${info.status || '?'} (${info.contentType || 'unknown'})`}`;
+      }
+    } catch (err) {
+      box.classList.add('error');
+      box.textContent = `Inspect failed: ${err.message}`;
+    }
+  });
+
+  $('edit-radio-play-btn').addEventListener('click', () => {
+    const testStation = {
+      id: $('edit-radio-id').value,
+      name: $('edit-radio-name').value.trim() || 'Test Station',
+      streamUrl: $('edit-radio-url').value.trim()
+    };
+    const testPref = {
+      mode: $('edit-radio-mode').value,
+      volumeTrim: Number($('edit-radio-vol').value),
+      metadataMode: $('edit-radio-meta').value,
+      autoReconnect: $('edit-radio-reconnect').value === 'true'
+    };
+    playRadioStation(testStation, testPref);
+    showToast(`Testing ${testStation.name}...`);
+  });
+
+  $('radio-edit-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const errEl = $('radio-edit-error');
+    errEl.classList.add('hidden');
+    const id = $('edit-radio-id').value;
+    const name = $('edit-radio-name').value.trim();
+    const streamUrl = $('edit-radio-url').value.trim();
+    const homepageUrl = $('edit-radio-home').value.trim();
+    const pref = {
+      mode: $('edit-radio-mode').value,
+      volumeTrim: Number($('edit-radio-vol').value),
+      metadataMode: $('edit-radio-meta').value,
+      autoReconnect: $('edit-radio-reconnect').value === 'true'
+    };
+    try {
+      await api('updateInternetRadioStation', { id, name, streamUrl, homepageUrl });
+      saveStationPref(id, pref);
+      $('radio-edit-modal').classList.add('hidden');
+      showToast(`Saved ${name}`);
+      await loadRadios();
+      if (state.currentItem?.type === 'radio' && String(state.currentItem.id) === String(id)) {
+        state.currentItem = { ...state.currentItem, name, streamUrl, homePageUrl: homepageUrl };
+        applyEffectiveVolume();
+        updatePlayerUI();
+      }
+      if (state.view === 'radio') renderRadio();
+      else if (state.view === 'home') renderHome();
     } catch (err) {
       errEl.textContent = err.message;
       errEl.classList.remove('hidden');

@@ -373,21 +373,35 @@ async function searchRadioBrowser(query) {
           }
         }
       }
+      const ALLOWED_CODECS = new Set(['MP3', 'AAC', 'AAC+']);
       return combined
         .filter((s) => {
-          if (!s || !(s.url_resolved || s.url)) return false;
-          if (s.lastcheckok === 0) return false;
-          const codec = String(s.codec || '').toUpperCase();
-          // Exclude formats browsers cannot play natively
-          if (codec.includes('WMA') || codec.includes('ASF')) return false;
+          const url = String(s?.url_resolved || s?.url || '').trim();
+          if (!url || !/^https?:\/\//i.test(url)) return false;
+          if (s.lastcheckok !== 1) return false;
+          if (/\.(asx|ram|wma|wvx)(\?|$)/i.test(url)) return false;
+
+          const codec = String(s.codec || '').toUpperCase().trim();
+          const isHlsFlag = Boolean(s.hls);
+          const isM3u8Url = /\.m3u8(\?|$)/i.test(url);
+
+          // Only allow HLS if the URL is an actual .m3u8 playlist
+          if (isHlsFlag && !isM3u8Url) return false;
+          // Only allow universally browser-playable codecs (MP3, AAC, AAC+) or valid .m3u8 HLS
+          if (!isM3u8Url && !ALLOWED_CODECS.has(codec)) return false;
+          if (!isM3u8Url && Number(s.bitrate || 0) < 32) return false;
           return true;
         })
         .sort((a, b) => {
-          // Prefer MP3/AAC streams over exotic codecs for best browser compatibility
+          // Prefer HTTPS + MP3/AAC streams
           const score = (x) => {
+            const u = String(x.url_resolved || x.url || '');
+            let pts = 0;
+            if (/^https:\/\//i.test(u)) pts += 2;
+            if (!x.hls) pts += 2;
             const c = String(x.codec || '').toUpperCase();
-            if (c === 'MP3' || c === 'AAC' || c === 'AAC+') return 2;
-            return 1;
+            if (c === 'MP3') pts += 1;
+            return pts;
           };
           return score(b) - score(a);
         })
@@ -399,9 +413,9 @@ async function searchRadioBrowser(query) {
           homepageUrl: (s.homepage || '').trim(),
           country: s.country || s.countrycode || '',
           tags: (s.tags || '').split(',').filter(Boolean).slice(0, 3).join(', '),
-          codec: s.codec || '',
+          codec: s.codec || (s.hls ? 'HLS' : ''),
           bitrate: s.bitrate || 0,
-          hls: Boolean(s.hls),
+          hls: Boolean(s.hls) || /\.m3u8(\?|$)/i.test(s.url_resolved || s.url || ''),
           favicon: s.favicon || ''
         }));
     } catch (err) {
@@ -409,6 +423,119 @@ async function searchRadioBrowser(query) {
     }
   }
   throw lastErr || new Error('Radio directory unavailable');
+}
+
+function probeRadioStream(targetUrl, redirectsLeft = 5) {
+  return new Promise((resolve) => {
+    let parsed;
+    try {
+      parsed = new URL(targetUrl);
+    } catch {
+      return resolve({ ok: false, playable: false, error: 'Invalid URL' });
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return resolve({ ok: false, playable: false, error: 'Only http/https URLs are supported' });
+    }
+
+    const client = parsed.protocol === 'https:' ? https : http;
+    let settled = false;
+    const finish = (data) => {
+      if (settled) return;
+      settled = true;
+      resolve(data);
+    };
+
+    const req = client.request(
+      parsed,
+      {
+        method: 'GET',
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+          'Icy-MetaData': '1',
+          Accept: '*/*'
+        }
+      },
+      (res) => {
+        if (
+          [301, 302, 303, 307, 308].includes(res.statusCode) &&
+          res.headers.location &&
+          redirectsLeft > 0
+        ) {
+          const nextUrl = new URL(res.headers.location, parsed).toString();
+          res.resume();
+          return resolve(probeRadioStream(nextUrl, redirectsLeft - 1));
+        }
+
+        const ct = String(res.headers['content-type'] || '').toLowerCase();
+        const isPlaylist =
+          redirectsLeft > 0 &&
+          (/\.(pls|m3u)(\?|$)/i.test(targetUrl) ||
+            ct.includes('scpls') ||
+            ct.includes('application/pls'));
+
+        if (isPlaylist && !/\.m3u8(\?|$)/i.test(targetUrl)) {
+          let body = '';
+          res.on('data', (chunk) => {
+            body += chunk.toString('utf8');
+            if (body.length > 32 * 1024) req.destroy();
+          });
+          res.on('end', () => {
+            if (!/#EXT-X-/i.test(body)) {
+              const inner = extractStreamUrlFromPlaylist(body);
+              if (inner && inner !== targetUrl) {
+                return resolve(probeRadioStream(inner, redirectsLeft - 1));
+              }
+            }
+            finish({
+              ok: res.statusCode >= 200 && res.statusCode < 300,
+              status: res.statusCode,
+              contentType: ct,
+              finalUrl: targetUrl,
+              isHls: /#EXT-X-/i.test(body) || /\.m3u8(\?|$)/i.test(targetUrl),
+              icyName: res.headers['icy-name'] || null,
+              bitrate: parseInt(res.headers['icy-br'], 10) || null,
+              icyMetadata: Boolean(parseInt(res.headers['icy-metaint'], 10)),
+              playable: res.statusCode >= 200 && res.statusCode < 300
+            });
+          });
+          return;
+        }
+
+        req.destroy();
+        const isHls =
+          /\.m3u8(\?|$)/i.test(targetUrl) ||
+          ct.includes('mpegurl') ||
+          ct.includes('vnd.apple.mpegurl');
+        const isAudio =
+          ct.includes('audio/mpeg') ||
+          ct.includes('audio/aac') ||
+          ct.includes('audio/aacp') ||
+          ct.includes('audio/mp4') ||
+          ct.includes('audio/ogg') ||
+          ct.includes('application/octet-stream');
+        const ok = res.statusCode >= 200 && res.statusCode < 300;
+        finish({
+          ok,
+          status: res.statusCode,
+          contentType: ct || 'unknown',
+          finalUrl: targetUrl,
+          isHls,
+          icyName: res.headers['icy-name'] || null,
+          bitrate: parseInt(res.headers['icy-br'], 10) || null,
+          icyMetadata: Boolean(parseInt(res.headers['icy-metaint'], 10)),
+          playable: ok && (isHls || isAudio)
+        });
+      }
+    );
+
+    req.setTimeout(5000, () => {
+      req.destroy();
+      finish({ ok: false, playable: false, error: 'Connection timed out' });
+    });
+    req.on('error', (err) => finish({ ok: false, playable: false, error: err.message }));
+    req.end();
+  });
 }
 
 function serveStatic(reqPath, res) {
@@ -496,6 +623,14 @@ const server = http.createServer(async (req, res) => {
     } catch (err) {
       return sendJson(res, 502, { error: 'Could not reach Radio Browser directory', detail: err.message });
     }
+  }
+
+  // Probe a radio stream for playability, codec, HLS, bitrate, and ICY metadata
+  if (pathname === '/api/radio-probe' && req.method === 'GET') {
+    const streamUrl = urlObj.searchParams.get('url');
+    if (!streamUrl) return sendJson(res, 400, { error: 'Missing url parameter' });
+    const info = await probeRadioStream(streamUrl);
+    return sendJson(res, 200, info);
   }
 
   // Static PWA assets
