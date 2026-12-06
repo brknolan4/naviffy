@@ -546,8 +546,31 @@
       showToast(`Copied "${query}" — set your Soulseek URL in Settings to open directly`);
       return;
     }
-    showToast(`Copied "${query}" — paste into Soulseek search`);
-    window.open(`${base}/searches`, '_blank', 'noopener');
+
+    // Open tab immediately on user click so Safari/iOS popup blockers allow it
+    const win = window.open('about:blank', '_blank');
+    try {
+      const res = await fetch('/api/slskd-search', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query, slskdUrl: base })
+      });
+      const data = await res.json();
+      const targetUrl = data?.url || `${base}/searches`;
+      if (win) win.location.href = targetUrl;
+      else window.open(targetUrl, '_blank', 'noopener');
+
+      if (data?.started) {
+        showToast(`Searching Soulseek for "${query}"!`);
+      } else {
+        showToast(`Copied "${query}" — paste into Soulseek search`);
+      }
+    } catch {
+      const fallbackUrl = `${base}/searches`;
+      if (win) win.location.href = fallbackUrl;
+      else window.open(fallbackUrl, '_blank', 'noopener');
+      showToast(`Copied "${query}" — paste into Soulseek search`);
+    }
   }
 
   async function fetchRadioTrackArtwork(stationId, artist, title) {

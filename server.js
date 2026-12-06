@@ -8,6 +8,9 @@ const PORT = Number(process.env.PORT) || 3000;
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const DEFAULT_NAVIDROME_URL = (process.env.NAVIDROME_URL || '').replace(/\/+$/, '');
 const DEFAULT_SLSKD_URL = (process.env.SLSKD_URL || '').replace(/\/+$/, '');
+const SLSKD_USERNAME = process.env.SLSKD_USERNAME || '';
+const SLSKD_PASSWORD = process.env.SLSKD_PASSWORD || '';
+const SLSKD_API_KEY = process.env.SLSKD_API_KEY || '';
 const artworkCache = new Map();
 
 const MIME_TYPES = {
@@ -631,6 +634,76 @@ async function fetchTrackArtwork(artist, title) {
   }
 }
 
+function postJson(targetUrl, payload, extraHeaders = {}, timeoutMs = 6000) {
+  return new Promise((resolve, reject) => {
+    const parsed = new URL(targetUrl);
+    const client = parsed.protocol === 'https:' ? https : http;
+    const body = JSON.stringify(payload || {});
+    const req = client.request(
+      parsed,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Content-Length': Buffer.byteLength(body),
+          Accept: 'application/json',
+          ...extraHeaders
+        }
+      },
+      (res) => {
+        let raw = '';
+        res.on('data', (chunk) => {
+          raw += chunk.toString('utf8');
+        });
+        res.on('end', () => {
+          if (res.statusCode < 200 || res.statusCode >= 300) {
+            return reject(new Error(`HTTP ${res.statusCode}: ${raw.slice(0, 120)}`));
+          }
+          try {
+            resolve(raw ? JSON.parse(raw) : {});
+          } catch {
+            resolve({});
+          }
+        });
+      }
+    );
+    req.setTimeout(timeoutMs, () => {
+      req.destroy();
+      reject(new Error('Request timed out'));
+    });
+    req.on('error', reject);
+    req.write(body);
+    req.end();
+  });
+}
+
+async function triggerSlskdSearch(baseUrl, query) {
+  const base = String(baseUrl || DEFAULT_SLSKD_URL || '').trim().replace(/\/+$/, '');
+  if (!base) return { started: false, url: '' };
+
+  const headers = {};
+  if (SLSKD_API_KEY) {
+    headers['X-API-Key'] = SLSKD_API_KEY;
+  } else if (SLSKD_USERNAME && SLSKD_PASSWORD) {
+    const session = await postJson(`${base}/api/v0/session`, {
+      username: SLSKD_USERNAME,
+      password: SLSKD_PASSWORD
+    });
+    if (!session?.token) throw new Error('No token returned by slskd');
+    headers['Authorization'] = `Bearer ${session.token}`;
+  } else {
+    return { started: false, url: `${base}/searches` };
+  }
+
+  const search = await postJson(`${base}/api/v0/searches`, { searchText: query }, headers);
+  const id = search?.id || '';
+  return {
+    started: true,
+    id,
+    url: id ? `${base}/searches/${encodeURIComponent(id)}` : `${base}/searches`
+  };
+}
+
 function serveStatic(reqPath, res) {
   const safePath = path.normalize(reqPath === '/' ? '/index.html' : reqPath).replace(/^(\.\.[/\\])+/, '');
   let filePath = path.join(PUBLIC_DIR, safePath);
@@ -736,6 +809,20 @@ const server = http.createServer(async (req, res) => {
     const title = urlObj.searchParams.get('title') || '';
     const art = await fetchTrackArtwork(artist, title);
     return sendJson(res, 200, art);
+  }
+
+  // Trigger a live search directly in slskd
+  if (pathname === '/api/slskd-search' && req.method === 'POST') {
+    try {
+      const body = await readJsonBody(req);
+      const query = String(body.query || '').trim();
+      const slskdUrl = String(body.slskdUrl || '').trim();
+      if (!query) return sendJson(res, 400, { error: 'Query is required' });
+      const result = await triggerSlskdSearch(slskdUrl, query);
+      return sendJson(res, 200, result);
+    } catch (err) {
+      return sendJson(res, 502, { started: false, error: err.message });
+    }
   }
 
   // Static PWA assets
