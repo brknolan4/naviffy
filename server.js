@@ -48,7 +48,19 @@ function readJsonBody(req) {
   });
 }
 
-function proxyRequest(targetUrl, req, res, redirectsLeft = 5) {
+function extractStreamUrlFromPlaylist(text) {
+  const lines = String(text || '').split(/\r?\n/);
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const plsMatch = line.match(/^File\d+\s*=\s*(https?:\/\/\S+)/i);
+    if (plsMatch) return plsMatch[1].trim();
+    if (/^https?:\/\/\S+/i.test(line)) return line;
+  }
+  return null;
+}
+
+function proxyRequest(targetUrl, req, res, redirectsLeft = 5, isRadio = false) {
   let parsed;
   try {
     parsed = new URL(targetUrl);
@@ -61,7 +73,12 @@ function proxyRequest(targetUrl, req, res, redirectsLeft = 5) {
   }
 
   const client = parsed.protocol === 'https:' ? https : http;
-  const headers = { 'User-Agent': 'Navify/1.0' };
+  const headers = {
+    'User-Agent': isRadio
+      ? 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
+      : 'Navify/1.0',
+    Accept: '*/*'
+  };
   if (req.headers.range) headers['Range'] = req.headers.range;
 
   const upstreamReq = client.request(
@@ -75,7 +92,39 @@ function proxyRequest(targetUrl, req, res, redirectsLeft = 5) {
       ) {
         const nextUrl = new URL(upstreamRes.headers.location, parsed).toString();
         upstreamRes.resume();
-        return proxyRequest(nextUrl, req, res, redirectsLeft - 1);
+        return proxyRequest(nextUrl, req, res, redirectsLeft - 1, isRadio);
+      }
+
+      const contentType = String(upstreamRes.headers['content-type'] || '').toLowerCase();
+      const looksLikePlaylist =
+        isRadio &&
+        redirectsLeft > 0 &&
+        (/\.(pls|m3u)(\?|$)/i.test(targetUrl) ||
+          contentType.includes('scpls') ||
+          contentType.includes('audio/x-mpegurl') ||
+          contentType.includes('audio/mpegurl') ||
+          contentType.includes('application/pls'));
+
+      if (looksLikePlaylist && !/\.m3u8(\?|$)/i.test(targetUrl)) {
+        let body = '';
+        upstreamRes.on('data', (chunk) => {
+          body += chunk.toString('utf8');
+          if (body.length > 64 * 1024) upstreamReq.destroy();
+        });
+        upstreamRes.on('end', () => {
+          // Only unwrap if it's NOT an HLS manifest (#EXT-X-)
+          if (!/#EXT-X-/i.test(body)) {
+            const innerUrl = extractStreamUrlFromPlaylist(body);
+            if (innerUrl && innerUrl !== targetUrl) {
+              return proxyRequest(innerUrl, req, res, redirectsLeft - 1, true);
+            }
+          }
+          res.writeHead(upstreamRes.statusCode || 200, {
+            'Content-Type': upstreamRes.headers['content-type'] || 'application/octet-stream'
+          });
+          res.end(body);
+        });
+        return;
       }
 
       const outHeaders = {};
@@ -325,7 +374,23 @@ async function searchRadioBrowser(query) {
         }
       }
       return combined
-        .filter((s) => s && (s.url_resolved || s.url))
+        .filter((s) => {
+          if (!s || !(s.url_resolved || s.url)) return false;
+          if (s.lastcheckok === 0) return false;
+          const codec = String(s.codec || '').toUpperCase();
+          // Exclude formats browsers cannot play natively
+          if (codec.includes('WMA') || codec.includes('ASF')) return false;
+          return true;
+        })
+        .sort((a, b) => {
+          // Prefer MP3/AAC streams over exotic codecs for best browser compatibility
+          const score = (x) => {
+            const c = String(x.codec || '').toUpperCase();
+            if (c === 'MP3' || c === 'AAC' || c === 'AAC+') return 2;
+            return 1;
+          };
+          return score(b) - score(a);
+        })
         .slice(0, 25)
         .map((s) => ({
           id: s.stationuuid,
@@ -336,6 +401,7 @@ async function searchRadioBrowser(query) {
           tags: (s.tags || '').split(',').filter(Boolean).slice(0, 3).join(', '),
           codec: s.codec || '',
           bitrate: s.bitrate || 0,
+          hls: Boolean(s.hls),
           favicon: s.favicon || ''
         }));
     } catch (err) {
@@ -410,7 +476,7 @@ const server = http.createServer(async (req, res) => {
   if (pathname === '/api/radio-proxy' && req.method === 'GET') {
     const streamUrl = urlObj.searchParams.get('url');
     if (!streamUrl) return sendJson(res, 400, { error: 'Missing url parameter' });
-    return proxyRequest(streamUrl, req, res);
+    return proxyRequest(streamUrl, req, res, 5, true);
   }
 
   // Fetch live ICY/HLS now-playing metadata for a radio stream

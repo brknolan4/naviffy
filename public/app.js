@@ -2,6 +2,7 @@
   const STORAGE_KEY = 'navify_auth_v1';
   const SETTINGS_KEY = 'navify_settings_v1';
   const PINNED_RADIOS_KEY = 'navify_pinned_radios_v1';
+  const RECENT_RADIOS_KEY = 'navify_recent_radios_v1';
   const RADIO_HISTORY_KEY = 'navify_radio_history_v1';
 
   const DEFAULT_SETTINGS = {
@@ -32,6 +33,22 @@
     } catch {
       return [];
     }
+  }
+
+  function loadRecentRadios() {
+    try {
+      const arr = JSON.parse(localStorage.getItem(RECENT_RADIOS_KEY) || '[]');
+      return Array.isArray(arr) ? arr.map(String) : [];
+    } catch {
+      return [];
+    }
+  }
+
+  function recordRecentRadio(stationId) {
+    const id = String(stationId);
+    const next = [id, ...state.recentRadioIds.filter((x) => x !== id)].slice(0, 10);
+    state.recentRadioIds = next;
+    localStorage.setItem(RECENT_RADIOS_KEY, JSON.stringify(next));
   }
 
   function savePinnedRadios(ids) {
@@ -129,6 +146,7 @@
     radioMetaTimer: null,
     settings: loadSettings(),
     pinnedRadioIds: loadPinnedRadios(),
+    recentRadioIds: loadRecentRadios(),
     radioHistory: loadRadioHistory()
   };
 
@@ -553,6 +571,7 @@
   function playRadioStation(station) {
     state.currentItem = { type: 'radio', ...station };
     state.radioNowPlaying = null;
+    if (station.id) recordRecentRadio(station.id);
     destroyHls();
 
     const rawUrl = station.streamUrl;
@@ -855,26 +874,64 @@
     return card;
   }
 
+  function getHomeRadioStations() {
+    if (!state.radios.length) return [];
+    const byId = new Map(state.radios.map((r) => [String(r.id), r]));
+    const picked = [];
+    const seen = new Set();
+
+    const addIfValid = (station) => {
+      if (!station || seen.has(String(station.id))) return;
+      seen.add(String(station.id));
+      picked.push(station);
+    };
+
+    // 1. Currently playing radio station first
+    if (state.currentItem?.type === 'radio') {
+      addIfValid(byId.get(String(state.currentItem.id)) || state.currentItem);
+    }
+    // 2. Most recently played stations
+    for (const id of state.recentRadioIds) {
+      if (picked.length >= 4) break;
+      addIfValid(byId.get(id));
+    }
+    // 3. Fill up to 4 with pinned / remaining stations
+    for (const id of state.pinnedRadioIds) {
+      if (picked.length >= 4) break;
+      addIfValid(byId.get(id));
+    }
+    for (const r of state.radios) {
+      if (picked.length >= 4) break;
+      addIfValid(r);
+    }
+    return picked.slice(0, 4);
+  }
+
   function updateHomeLiveRadioSlot() {
     const slot = $('home-live-radio-slot');
     if (!slot) return;
-    const isRadioPlaying = state.currentItem?.type === 'radio' && !audio.paused;
-    if (!isRadioPlaying) {
+    const stations = getHomeRadioStations();
+    if (!stations.length) {
       slot.innerHTML = '';
       slot.classList.add('hidden');
       return;
     }
-    const station = state.currentItem;
-    const existing = slot.querySelector('.radio-card');
-    if (!existing || existing.dataset.radioId !== String(station.id)) {
+
+    const desiredKey = stations.map((s) => String(s.id)).join(',');
+    if (slot.dataset.stationKey !== desiredKey) {
+      slot.dataset.stationKey = desiredKey;
       slot.innerHTML = `
         <div class="section-header">
-          <h2>On Air Now</h2>
-          <button class="btn-ghost-sm" id="home-see-radio">All stations</button>
+          <h2>Live Radio</h2>
+          <button class="btn-ghost-sm" id="home-see-radio">See all</button>
         </div>
+        <div class="radio-grid"></div>
       `;
-      const idx = Math.max(0, state.radios.findIndex((r) => String(r.id) === String(station.id)));
-      slot.appendChild(createRadioCard(station, idx));
+      const grid = slot.querySelector('.radio-grid');
+      stations.forEach((st) => {
+        const colorIdx = Math.max(0, state.radios.findIndex((r) => String(r.id) === String(st.id)));
+        grid.appendChild(createRadioCard(st, colorIdx));
+      });
       slot.querySelector('#home-see-radio').addEventListener('click', () => navigate('radio'));
     }
     slot.classList.remove('hidden');
@@ -896,13 +953,18 @@
 
     document.querySelectorAll('.radio-card[data-radio-id]').forEach((card) => {
       const isPlaying = activeRadioId !== null && card.dataset.radioId === activeRadioId;
+      const inHome = Boolean(card.closest('#home-live-radio-slot'));
       card.classList.toggle('is-playing', isPlaying);
+      card.classList.toggle('is-dimmed', inHome && activeRadioId !== null && !isPlaying);
+
       const badge = card.querySelector('.live-badge');
       if (badge) {
         badge.classList.toggle('active', isPlaying);
         badge.innerHTML = isPlaying
           ? `<span class="live-dot"></span>PLAYING LIVE<span class="eq-bars"><span></span><span></span><span></span></span>`
-          : `RADIO`;
+          : inHome
+            ? `RECENT`
+            : `RADIO`;
       }
       const nowEl = card.querySelector('.radio-card-now');
       const urlEl = card.querySelector('.radio-card-url');
@@ -1193,8 +1255,15 @@
             <div class="radio-dir-name">${escapeHtml(st.name)}</div>
             <div class="radio-dir-meta">${escapeHtml(metaParts.join(' • ') || st.streamUrl)}</div>
           </div>
-          <button type="button" class="radio-dir-add">+ Add</button>
+          <div style="display:flex;gap:6px;flex-shrink:0">
+            <button type="button" class="copy-btn radio-dir-test" title="Preview stream">▶</button>
+            <button type="button" class="radio-dir-add">+ Add</button>
+          </div>
         `;
+        item.querySelector('.radio-dir-test').addEventListener('click', () => {
+          playRadioStation({ id: `preview-${st.id}`, name: st.name, streamUrl: st.streamUrl });
+          showToast(`Previewing ${st.name}`);
+        });
         const addBtn = item.querySelector('.radio-dir-add');
         addBtn.addEventListener('click', async () => {
           addBtn.disabled = true;

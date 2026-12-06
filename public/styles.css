@@ -1419,14 +1419,21 @@ svg {
   fill: currentColor;
 }
 
-/* Home Single Live Radio Banner */
+/* Home Live Radio (Last 4 Played, Active Highlighted) */
 .home-live-wrap {
   margin-bottom: 28px;
 }
 
-.home-live-wrap .radio-card {
-  max-width: 460px;
-  min-height: 128px;
+.radio-card.is-dimmed {
+  opacity: 0.72;
+  filter: saturate(0.7);
+  transform: scale(0.985);
+}
+
+.radio-card.is-dimmed:hover {
+  opacity: 0.96;
+  filter: saturate(1);
+  transform: translateY(-2px);
 }
 
 /* Radio Directory Search Modal */
