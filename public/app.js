@@ -526,6 +526,7 @@
     });
 
     $('back-btn').classList.toggle('hidden', state.history.length === 0);
+    $('topbar-home-btn').classList.toggle('hidden', view === 'home');
     $('main-content').scrollTop = 0;
 
     if (view === 'home') renderHome();
@@ -547,6 +548,17 @@
   $('back-btn').addEventListener('click', () => {
     const prev = state.history.pop();
     if (prev) navigate(prev.view, prev.params, false);
+    else navigate('home', null, false);
+  });
+
+  $('topbar-home-btn').addEventListener('click', () => {
+    state.history = [];
+    navigate('home', null, false);
+  });
+
+  $('sidebar-home-brand').addEventListener('click', () => {
+    state.history = [];
+    navigate('home', null, false);
   });
 
   document.querySelectorAll('.nav-item, .mobile-nav-item').forEach((btn) => {
@@ -575,8 +587,21 @@
     return (state.settings?.slskdUrl || state.defaultSlskdUrl || '').trim().replace(/\/+$/, '');
   }
 
-  function openInSoulseek(artist, title) {
-    const query = artist ? `${artist} - ${title}` : title;
+  function cleanSoulseekQuery(artist, title) {
+    const strip = (s) =>
+      String(s || '')
+        .replace(/\s*[\(\[\{][^)\]\}]*[\)\]\}]\s*/g, ' ')
+        .replace(/\b(feat\.?|ft\.?|featuring)\b.*$/i, '')
+        .replace(/[^\p{L}\p{N}\s']/gu, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+    const a = strip(artist);
+    const t = strip(title);
+    return [a, t].filter(Boolean).join(' ').trim();
+  }
+
+  function runSlskModalSearch(rawQuery) {
+    const query = String(rawQuery || '').trim();
     if (!query) return;
     navigator.clipboard?.writeText(query).catch(() => {});
 
@@ -587,10 +612,11 @@
     }
 
     clearInterval(state.slskPollTimer);
-    $('slsk-modal-title').textContent = `Soulseek: ${query}`;
-    $('slsk-modal-sub').textContent = 'Starting search on slskd...';
+    $('slsk-search-input').value = query;
+    $('slsk-modal-title').textContent = 'Soulseek Quick Download';
+    $('slsk-modal-sub').textContent = `Searching open-queue peers for "${query}"...`;
     $('slsk-open-external').classList.add('hidden');
-    $('slsk-results').innerHTML = '<div class="radio-dir-empty">Querying Soulseek peers...</div>';
+    $('slsk-results').innerHTML = '<div class="radio-dir-empty">Querying Soulseek peers (open queues only)...</div>';
     $('slsk-modal').classList.remove('hidden');
 
     (async () => {
@@ -620,11 +646,18 @@
             const payload = await r.json();
             const items = payload.results || [];
             if (items.length) {
-              $('slsk-modal-sub').textContent = `${items.length} matches found (free slots first)`;
+              $('slsk-modal-sub').textContent = `${items.length} open-queue matches ready to download`;
               renderSlskResults(items, base);
             } else if (polls >= 6) {
-              $('slsk-modal-sub').textContent = 'No instant matches yet — try Open slskd ↗';
-              $('slsk-results').innerHTML = '<div class="radio-dir-empty">No peer matches arrived yet. You can check full results in slskd.</div>';
+              const total = Number(payload.totalFound || 0);
+              $('slsk-modal-sub').textContent = total
+                ? `${total} matches found, but all queues are currently busy`
+                : 'No open-queue matches found — try simplifying the search above';
+              $('slsk-results').innerHTML = `<div class="radio-dir-empty">${
+                total
+                  ? `${total} files matched, but none have an open queue right now. Try Open slskd ↗ or simplify the search.`
+                  : 'No matches found. Try shortening the query above to just the song or artist name.'
+              }</div>`;
             }
           } catch {
             // ignore transient poll errors
@@ -643,6 +676,21 @@
       }
     })();
   }
+
+  function openInSoulseek(artist, title) {
+    const cleanQ = cleanSoulseekQuery(artist, title) || [artist, title].filter(Boolean).join(' ');
+    runSlskModalSearch(cleanQ);
+  }
+
+  $('slsk-search-btn').addEventListener('click', () => {
+    runSlskModalSearch($('slsk-search-input').value);
+  });
+  $('slsk-search-input').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      runSlskModalSearch($('slsk-search-input').value);
+    }
+  });
 
   function renderSlskResults(items, base) {
     const out = $('slsk-results');
@@ -2703,6 +2751,16 @@
     } catch (err) {
       showToast(`Create failed: ${err.message}`);
     }
+  });
+
+  // Graceful image error fallback so broken/missing artwork never shows a broken icon
+  $('player-art').addEventListener('error', () => {
+    $('player-art').classList.add('hidden');
+    $('player-art-placeholder').classList.remove('hidden');
+  });
+  $('np-art').addEventListener('error', () => {
+    $('np-art').classList.add('hidden');
+    $('np-art-placeholder').classList.remove('hidden');
   });
 
   if ('serviceWorker' in navigator) {

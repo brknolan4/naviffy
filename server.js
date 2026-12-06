@@ -594,10 +594,22 @@ function probeRadioStream(targetUrl, redirectsLeft = 5) {
   });
 }
 
+function cleanMetaPiece(str) {
+  return String(str || '')
+    .replace(/\s*[\(\[\{][^)\]\}]*[\)\]\}]\s*/g, ' ') // strip (Remastered), [Live], etc.
+    .replace(/\b(feat\.?|ft\.?|featuring)\b.*$/i, '')
+    .replace(/\s*[-–—|\/]\s*(live|remaster(ed)?|radio edit|mono|stereo|single version).*$/i, '')
+    .replace(/[^\p{L}\p{N}\s'&]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 async function fetchTrackArtwork(artist, title) {
-  const a = String(artist || '').trim();
-  const t = String(title || '').trim();
-  const term = [a, t].filter(Boolean).join(' ');
+  const rawA = String(artist || '').trim();
+  const rawT = String(title || '').trim();
+  const cleanA = cleanMetaPiece(rawA);
+  const cleanT = cleanMetaPiece(rawT);
+  const term = [cleanA || rawA, cleanT || rawT].filter(Boolean).join(' ');
   if (!term) return { artworkUrl: null, album: null };
 
   const cacheKey = term.toLowerCase();
@@ -606,21 +618,28 @@ async function fetchTrackArtwork(artist, title) {
   }
 
   try {
-    const params = new URLSearchParams({
-      term,
-      media: 'music',
-      entity: 'song',
-      limit: '3'
-    });
-    const data = await fetchJson(`https://itunes.apple.com/search?${params.toString()}`, 5000);
-    const results = Array.isArray(data?.results) ? data.results : [];
-    const hit = results[0];
+    const queryItunes = async (qStr) => {
+      const params = new URLSearchParams({
+        term: qStr,
+        media: 'music',
+        entity: 'song',
+        limit: '5'
+      });
+      const data = await fetchJson(`https://itunes.apple.com/search?${params.toString()}`, 5000);
+      return Array.isArray(data?.results) ? data.results : [];
+    };
+
+    let results = await queryItunes(term);
+    if (!results.length && cleanT && cleanT !== term) {
+      results = await queryItunes(cleanT);
+    }
+    const hit = results.find((r) => r.artworkUrl100) || results[0];
     const result = hit?.artworkUrl100
       ? {
           artworkUrl: hit.artworkUrl100.replace(/100x100bb/i, '600x600bb'),
           album: hit.collectionName || null,
-          artist: hit.artistName || a || null,
-          title: hit.trackName || t || null
+          artist: hit.artistName || cleanA || rawA || null,
+          title: hit.trackName || cleanT || rawT || null
         }
       : { artworkUrl: null, album: null };
 
@@ -769,15 +788,19 @@ async function fetchSlskdSearchResponses(baseUrl, searchId) {
     }
   }
 
-  flat.sort((a, b) => {
-    if (a.hasFreeUploadSlot !== b.hasFreeUploadSlot) return a.hasFreeUploadSlot ? -1 : 1;
-    if (a.queueLength !== b.queueLength) return a.queueLength - b.queueLength;
+  const openQueueOnly = flat.filter((x) => x.hasFreeUploadSlot && x.queueLength === 0);
+  const sortFn = (a, b) => {
     const fmtScore = (x) => (x.ext === 'FLAC' ? 3 : x.bitRate >= 256 ? 2 : 1);
     if (fmtScore(a) !== fmtScore(b)) return fmtScore(b) - fmtScore(a);
     return b.uploadSpeed - a.uploadSpeed;
-  });
+  };
+  openQueueOnly.sort(sortFn);
 
-  return { results: flat.slice(0, 25) };
+  return {
+    results: openQueueOnly.slice(0, 25),
+    totalFound: flat.length,
+    openQueueCount: openQueueOnly.length
+  };
 }
 
 async function enqueueSlskdDownload(baseUrl, username, filename, size) {
@@ -794,8 +817,10 @@ async function enqueueSlskdDownload(baseUrl, username, filename, size) {
 }
 
 async function fetchLyrics(artist, title, album = '', duration = 0) {
-  const a = String(artist || '').trim();
-  const t = String(title || '').trim();
+  const rawA = String(artist || '').trim();
+  const rawT = String(title || '').trim();
+  const a = cleanMetaPiece(rawA) || rawA;
+  const t = cleanMetaPiece(rawT) || rawT;
   if (!t) return { syncedLyrics: null, plainLyrics: null };
 
   const cacheKey = `${a}::${t}`.toLowerCase();
@@ -805,7 +830,7 @@ async function fetchLyrics(artist, title, album = '', duration = 0) {
   try {
     if (a) {
       const p = new URLSearchParams({ artist_name: a, track_name: t });
-      if (album) p.set('album_name', album);
+      if (album) p.set('album_name', cleanMetaPiece(album) || album);
       if (duration > 0) p.set('duration', String(Math.round(duration)));
       const exact = await fetchJson(`https://lrclib.net/api/get?${p.toString()}`, 5000).catch(() => null);
       if (exact && (exact.syncedLyrics || exact.plainLyrics)) {
@@ -820,14 +845,26 @@ async function fetchLyrics(artist, title, album = '', duration = 0) {
         result = { syncedLyrics: hit.syncedLyrics || null, plainLyrics: hit.plainLyrics || null };
       }
     }
+    // Last fallback: search by cleaned title only if artist had extra radio text
+    if (!result.syncedLyrics && !result.plainLyrics && a && t.length >= 4) {
+      const q2 = new URLSearchParams({ track_name: t });
+      const list2 = await fetchJson(`https://lrclib.net/api/search?${q2.toString()}`, 5000).catch(() => []);
+      const hit2 = Array.isArray(list2) ? list2.find((x) => x.syncedLyrics || x.plainLyrics) : null;
+      if (hit2) {
+        result = { syncedLyrics: hit2.syncedLyrics || null, plainLyrics: hit2.plainLyrics || null };
+      }
+    }
   } catch {
     // ignore
   }
 
-  if (lyricsCache.size >= 150) {
-    lyricsCache.delete(lyricsCache.keys().next().value);
+  // Only cache positive hits so transient failures can retry
+  if (result.syncedLyrics || result.plainLyrics) {
+    if (lyricsCache.size >= 150) {
+      lyricsCache.delete(lyricsCache.keys().next().value);
+    }
+    lyricsCache.set(cacheKey, result);
   }
-  lyricsCache.set(cacheKey, result);
   return result;
 }
 
