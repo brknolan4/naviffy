@@ -70,6 +70,10 @@
           <svg viewBox="0 0 24 24"><path d="M3.24 6.15C2.51 6.43 2 7.17 2 8v12a2 2 0 002 2h16a2 2 0 002-2V8a2 2 0 00-2-2H8.3l8.26-3.34L15.88 1 3.24 6.15zM7 20a3 3 0 110-6 3 3 0 010 6zm13-8h-2v-2h-2v2H4V8h16v4z"/></svg>
           <span>Radio</span>
         </button>
+        <button class="nav-item" data-view="podcasts">
+          <svg viewBox="0 0 24 24"><path d="M12 14c1.66 0 3-1.34 3-3V5c0-1.66-1.34-3-3-3S9 3.34 9 5v6c0 1.66 1.34 3 3 3zm5.91-3c-.49 0-.9.36-.98.85C16.52 14.2 14.47 16 12 16s-4.52-1.8-4.93-4.15c-.08-.49-.49-.85-.98-.85-.61 0-1.09.54-1 1.14.49 3 2.89 5.35 5.91 5.78V20c0 .55.45 1 1 1s1-.45 1-1v-2.08c3.02-.43 5.42-2.78 5.91-5.78.1-.6-.39-1.14-1-1.14z"/></svg>
+          <span>Podcasts</span>
+        </button>
         <button class="nav-item" data-view="library">
           <svg viewBox="0 0 24 24"><path d="M4 6H2v14c0 1.1.9 2 2 2h14v-2H4V6zm16-4H8c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2zm-3 9h-2.5v4.5a2.5 2.5 0 11-2-2.45V7h4.5v4z"/></svg>
           <span>Your Library</span>
@@ -167,6 +171,7 @@
       </div>
 
       <div class="player-right desktop-only">
+        <button id="player-speed-btn" class="slsk-pill-btn hidden" title="Playback Speed">1.0x</button>
         <button id="btn-eq" class="icon-btn" title="Equalizer" aria-label="Equalizer">
           <svg viewBox="0 0 24 24"><path d="M7 18h2V6H7v12zm4 4h2V2h-2v20zm-8-8h2v-4H3v4zm12 4h2V6h-2v12zm4-8v4h2v-4h-2z"/></svg>
         </button>
@@ -194,6 +199,10 @@
         <svg viewBox="0 0 24 24"><path d="M3.24 6.15C2.51 6.43 2 7.17 2 8v12a2 2 0 002 2h16a2 2 0 002-2V8a2 2 0 00-2-2H8.3l8.26-3.34L15.88 1 3.24 6.15zM7 20a3 3 0 110-6 3 3 0 010 6zm13-8h-2v-2h-2v2H4V8h16v4z"/></svg>
         <span>Radio</span>
       </button>
+      <button class="mobile-nav-item" data-view="podcasts">
+        <svg viewBox="0 0 24 24"><path d="M12 14c1.66 0 3-1.34 3-3V5c0-1.66-1.34-3-3-3S9 3.34 9 5v6c0 1.66 1.34 3 3 3zm5.91-3c-.49 0-.9.36-.98.85C16.52 14.2 14.47 16 12 16s-4.52-1.8-4.93-4.15c-.08-.49-.49-.85-.98-.85-.61 0-1.09.54-1 1.14.49 3 2.89 5.35 5.91 5.78V20c0 .55.45 1 1 1s1-.45 1-1v-2.08c3.02-.43 5.42-2.78 5.91-5.78.1-.6-.39-1.14-1-1.14z"/></svg>
+        <span>Podcasts</span>
+      </button>
       <button class="mobile-nav-item" data-view="library">
         <svg viewBox="0 0 24 24"><path d="M4 6H2v14c0 1.1.9 2 2 2h14v-2H4V6zm16-4H8c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2zm-3 9h-2.5v4.5a2.5 2.5 0 11-2-2.45V7h4.5v4z"/></svg>
         <span>Library</span>
@@ -210,7 +219,8 @@
       </button>
       <span id="np-context" class="np-context">NOW PLAYING</span>
       <div style="display:flex;align-items:center;gap:4px">
-        <button id="np-lyrics-btn" class="icon-btn" title="Lyrics" aria-label="Lyrics">
+        <button id="np-speed-btn" class="slsk-pill-btn hidden" title="Playback Speed">1.0x</button>
+        <button id="np-lyrics-btn" class="icon-btn" title="Lyrics / Show Notes" aria-label="Lyrics or Show Notes">
           <svg viewBox="0 0 24 24"><path d="M12 3v10.55c-.59-.34-1.27-.55-2-.55-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4V7h4V3h-6zm-8 14h2v2H4v-2zm0-4h2v2H4v-2zm0-4h2v2H4V9z"/></svg>
         </button>
         <button id="np-eq-btn" class="icon-btn" title="Equalizer" aria-label="Equalizer">
@@ -521,6 +531,41 @@
         <div class="eq-band"><span class="eq-val" id="eq-val-3">0 dB</span><input type="range" class="eq-range" data-band="3" min="-12" max="12" step="1" value="0" /><span class="eq-freq">3.6 kHz</span></div>
         <div class="eq-band"><span class="eq-val" id="eq-val-4">0 dB</span><input type="range" class="eq-range" data-band="4" min="-12" max="12" step="1" value="0" /><span class="eq-freq">14 kHz</span></div>
       </div>
+    </div>
+  </div>
+
+  <!-- Add Podcast Modal -->
+  <div id="podcast-modal" class="modal-backdrop hidden">
+    <div class="modal-card modal-card-wide">
+      <div class="modal-header">
+        <h2>Add Podcast</h2>
+        <button id="podcast-modal-close" class="icon-btn" aria-label="Close">
+          <svg viewBox="0 0 24 24"><path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+        </button>
+      </div>
+      <div class="modal-tabs">
+        <button type="button" id="pod-tab-search" class="modal-tab active">Search Directory</button>
+        <button type="button" id="pod-tab-rss" class="modal-tab">Manual RSS URL</button>
+      </div>
+
+      <div id="pod-search-pane">
+        <div class="radio-dir-search-row">
+          <input type="search" id="pod-search-input" placeholder="Search podcasts (e.g. Acquired, Huberman, Freakonomics)..." />
+          <button type="button" id="pod-search-btn" class="btn-primary" style="padding:10px 16px;white-space:nowrap">Search</button>
+        </div>
+        <div id="pod-search-results" class="radio-dir-list">
+          <div class="radio-dir-empty">Search millions of podcasts and subscribe in 1 tap.</div>
+        </div>
+      </div>
+
+      <form id="pod-rss-form" class="login-form hidden">
+        <div class="field">
+          <label for="pod-rss-url">Podcast RSS Feed URL</label>
+          <input type="url" id="pod-rss-url" placeholder="https://feeds.example.com/podcast.xml" required />
+        </div>
+        <div id="pod-rss-error" class="form-error hidden"></div>
+        <button type="submit" class="btn-primary">Subscribe to RSS Feed</button>
+      </form>
     </div>
   </div>
 

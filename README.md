@@ -15,6 +15,7 @@ Designed to run effortlessly on a **Raspberry Pi**, home server, or local machin
   - **Recently Heard on Radio:** Logs detected radio tracks with 1-click **Copy** (`Artist - Title`) for quick lookup or downloading.
   - **Live Playing Indicators:** Highlights the active station with a glowing ring, pulsing `PLAYING LIVE` badge, and animated equalizer bars, and surfaces only the currently playing station on Home.
   - **Built-in Stream Proxy:** Plays MP3, AAC, and HLS (`.m3u8`) streams (native HLS on Safari/iOS, `hls.js` on Chrome/Firefox/Edge) while avoiding CORS and mixed-content issues.
+- **Built-In Podcasts Hub:** Search millions of podcasts via iTunes Podcast Search (or paste any RSS feed URL), sync subscriptions and exact episode resume timestamps across devices (`./data:/app/data`), adjust playback speed (`1.0x–2.0x`), skip `-15s/+30s`, view Show Notes, and import/export OPML.
 - **Settings & Controls:** Manage server connection status, trigger on-demand Navidrome library rescans, choose streaming quality (`Original / Lossless`, `320k`, `192k`, `128k`), and customize auto-sync & metadata polling intervals.
 - **Automatic Library Sync:** Polls Navidrome's scan status while open (and immediately when switching back to the app) so newly imported music appears automatically without reloading.
 - **Mobile & CarPlay Ready:** Responsive desktop sidebar, mobile bottom navigation, full-screen Now Playing sheet, and Media Session API lock-screen controls.

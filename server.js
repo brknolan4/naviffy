@@ -6,6 +6,8 @@ const crypto = require('crypto');
 
 const PORT = Number(process.env.PORT) || 3000;
 const PUBLIC_DIR = path.join(__dirname, 'public');
+const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
+const PODCASTS_FILE = path.join(DATA_DIR, 'podcasts.json');
 const DEFAULT_NAVIDROME_URL = (process.env.NAVIDROME_URL || '').replace(/\/+$/, '');
 const DEFAULT_SLSKD_URL = (process.env.SLSKD_URL || '').replace(/\/+$/, '');
 const SLSKD_USERNAME = process.env.SLSKD_USERNAME || '';
@@ -13,6 +15,7 @@ const SLSKD_PASSWORD = process.env.SLSKD_PASSWORD || '';
 const SLSKD_API_KEY = process.env.SLSKD_API_KEY || '';
 const artworkCache = new Map();
 const lyricsCache = new Map();
+const podcastFeedCache = new Map();
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -868,6 +871,214 @@ async function fetchLyrics(artist, title, album = '', duration = 0) {
   return result;
 }
 
+function loadPodcastStore() {
+  try {
+    if (fs.existsSync(PODCASTS_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(PODCASTS_FILE, 'utf8'));
+      return {
+        subscriptions: Array.isArray(parsed.subscriptions) ? parsed.subscriptions : [],
+        progress: parsed.progress && typeof parsed.progress === 'object' ? parsed.progress : {}
+      };
+    }
+  } catch {
+    // ignore corrupt/missing file
+  }
+  return { subscriptions: [], progress: {} };
+}
+
+function savePodcastStore(store) {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  const tmp = `${PODCASTS_FILE}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(store, null, 2), 'utf8');
+  fs.renameSync(tmp, PODCASTS_FILE);
+}
+
+function fetchText(targetUrl, redirectsLeft = 5, timeoutMs = 8000) {
+  return new Promise((resolve, reject) => {
+    let parsed;
+    try {
+      parsed = new URL(targetUrl);
+    } catch {
+      return reject(new Error('Invalid URL'));
+    }
+    const client = parsed.protocol === 'https:' ? https : http;
+    const req = client.request(
+      parsed,
+      {
+        method: 'GET',
+        headers: {
+          'User-Agent': 'Naviffy/1.0 (+https://github.com/brknolan4/naviffy)',
+          Accept: 'application/rss+xml, application/xml, text/xml, */*'
+        }
+      },
+      (res) => {
+        if (
+          [301, 302, 303, 307, 308].includes(res.statusCode) &&
+          res.headers.location &&
+          redirectsLeft > 0
+        ) {
+          const next = new URL(res.headers.location, parsed).toString();
+          res.resume();
+          return resolve(fetchText(next, redirectsLeft - 1, timeoutMs));
+        }
+        if (res.statusCode < 200 || res.statusCode >= 300) {
+          res.resume();
+          return reject(new Error(`HTTP ${res.statusCode}`));
+        }
+        const chunks = [];
+        let size = 0;
+        res.on('data', (c) => {
+          chunks.push(c);
+          size += c.length;
+          if (size > 6 * 1024 * 1024) {
+            req.destroy();
+            reject(new Error('Feed too large'));
+          }
+        });
+        res.on('end', () => resolve(Buffer.concat(chunks, size).toString('utf8')));
+      }
+    );
+    req.setTimeout(timeoutMs, () => {
+      req.destroy();
+      reject(new Error('Feed request timed out'));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+function decodeXmlEntities(str) {
+  return String(str || '')
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n)))
+    .replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCharCode(parseInt(h, 16)))
+    .trim();
+}
+
+function stripHtmlTags(str) {
+  return decodeXmlEntities(str)
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/p>/gi, '\n\n')
+    .replace(/<[^>]+>/g, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+function extractXmlTag(block, tagName) {
+  const re = new RegExp(`<${tagName}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/${tagName}>`, 'i');
+  const m = block.match(re);
+  return m ? decodeXmlEntities(m[1]) : '';
+}
+
+function parseDurationToSec(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return 0;
+  if (/^\d+$/.test(s)) return Number(s);
+  const parts = s.split(':').map(Number);
+  if (parts.some((n) => Number.isNaN(n))) return 0;
+  if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  if (parts.length === 2) return parts[0] * 60 + parts[1];
+  return 0;
+}
+
+function parsePodcastRss(xml, feedUrl) {
+  const channelMatch = xml.match(/<channel\b[^>]*>([\s\S]*?)<\/channel>/i);
+  const channel = channelMatch ? channelMatch[1] : xml;
+  const firstItemIdx = channel.search(/<item\b/i);
+  const header = firstItemIdx >= 0 ? channel.slice(0, firstItemIdx) : channel;
+
+  const title = extractXmlTag(header, 'title') || 'Untitled Podcast';
+  const author = extractXmlTag(header, 'itunes:author') || extractXmlTag(header, 'author') || '';
+  const description = stripHtmlTags(extractXmlTag(header, 'description') || extractXmlTag(header, 'itunes:summary'));
+  const imgHref =
+    header.match(/<itunes:image[^>]+href=["']([^"']+)["']/i)?.[1] ||
+    extractXmlTag(header.match(/<image\b[^>]*>[\s\S]*?<\/image>/i)?.[0] || '', 'url') ||
+    '';
+
+  const episodes = [];
+  const itemRe = /<item\b[^>]*>([\s\S]*?)<\/item>/gi;
+  let m;
+  while ((m = itemRe.exec(channel)) !== null && episodes.length < 100) {
+    const item = m[1];
+    const encMatch = item.match(/<enclosure\b[^>]*>/i);
+    if (!encMatch) continue;
+    const encTag = encMatch[0];
+    const audioUrl = encTag.match(/url=["']([^"']+)["']/i)?.[1];
+    if (!audioUrl) continue;
+
+    const epTitle = extractXmlTag(item, 'title') || 'Untitled Episode';
+    const guid = extractXmlTag(item, 'guid') || audioUrl;
+    const pubDate = extractXmlTag(item, 'pubDate') || '';
+    const duration = parseDurationToSec(extractXmlTag(item, 'itunes:duration'));
+    const epDesc = stripHtmlTags(
+      extractXmlTag(item, 'itunes:summary') || extractXmlTag(item, 'description') || extractXmlTag(item, 'content:encoded')
+    ).slice(0, 3000);
+    const epArt = item.match(/<itunes:image[^>]+href=["']([^"']+)["']/i)?.[1] || imgHref;
+
+    episodes.push({
+      guid,
+      title: epTitle,
+      audioUrl: decodeXmlEntities(audioUrl),
+      pubDate,
+      duration,
+      description: epDesc,
+      artworkUrl: decodeXmlEntities(epArt)
+    });
+  }
+
+  return {
+    title,
+    author,
+    description: description.slice(0, 1200),
+    artworkUrl: decodeXmlEntities(imgHref),
+    feedUrl,
+    episodes
+  };
+}
+
+async function searchPodcasts(query) {
+  const q = String(query || '').trim();
+  if (!q) return [];
+  const params = new URLSearchParams({
+    term: q,
+    media: 'podcast',
+    entity: 'podcast',
+    limit: '20'
+  });
+  const data = await fetchJson(`https://itunes.apple.com/search?${params.toString()}`, 6000);
+  const results = Array.isArray(data?.results) ? data.results : [];
+  return results
+    .filter((p) => p && p.feedUrl)
+    .map((p) => ({
+      id: String(p.collectionId || crypto.createHash('md5').update(p.feedUrl).digest('hex').slice(0, 12)),
+      title: p.collectionName || p.trackName || 'Untitled Podcast',
+      author: p.artistName || '',
+      feedUrl: p.feedUrl,
+      artworkUrl: (p.artworkUrl600 || p.artworkUrl100 || '').replace(/100x100bb/i, '600x600bb'),
+      genre: p.primaryGenreName || ''
+    }));
+}
+
+async function getPodcastFeed(feedUrl) {
+  const key = String(feedUrl || '').trim();
+  const cached = podcastFeedCache.get(key);
+  if (cached && Date.now() - cached.ts < 10 * 60 * 1000) {
+    return cached.data;
+  }
+  const xml = await fetchText(key);
+  const data = parsePodcastRss(xml, key);
+  if (podcastFeedCache.size >= 40) {
+    podcastFeedCache.delete(podcastFeedCache.keys().next().value);
+  }
+  podcastFeedCache.set(key, { ts: Date.now(), data });
+  return data;
+}
+
 function serveStatic(reqPath, res) {
   const safePath = path.normalize(reqPath === '/' ? '/index.html' : reqPath).replace(/^(\.\.[/\\])+/, '');
   let filePath = path.join(PUBLIC_DIR, safePath);
@@ -1020,6 +1231,97 @@ const server = http.createServer(async (req, res) => {
     const duration = Number(urlObj.searchParams.get('duration') || 0);
     const data = await fetchLyrics(artist, title, album, duration);
     return sendJson(res, 200, data);
+  }
+
+  // --- Podcasts API ---
+  if (pathname === '/api/podcasts/search' && req.method === 'GET') {
+    const q = urlObj.searchParams.get('q') || '';
+    try {
+      const podcasts = await searchPodcasts(q);
+      return sendJson(res, 200, { podcasts });
+    } catch (err) {
+      return sendJson(res, 502, { error: 'Podcast search failed', detail: err.message });
+    }
+  }
+
+  if (pathname === '/api/podcasts/feed' && req.method === 'GET') {
+    const feedUrl = urlObj.searchParams.get('url') || '';
+    if (!feedUrl) return sendJson(res, 400, { error: 'Missing url parameter' });
+    try {
+      const feed = await getPodcastFeed(feedUrl);
+      return sendJson(res, 200, feed);
+    } catch (err) {
+      return sendJson(res, 502, { error: 'Could not load podcast feed', detail: err.message });
+    }
+  }
+
+  if (pathname === '/api/podcasts/state' && req.method === 'GET') {
+    return sendJson(res, 200, loadPodcastStore());
+  }
+
+  if (pathname === '/api/podcasts/subscriptions' && req.method === 'POST') {
+    try {
+      const body = await readJsonBody(req);
+      const items = Array.isArray(body.items) ? body.items : [body];
+      const store = loadPodcastStore();
+      let added = 0;
+      for (const item of items) {
+        const feedUrl = String(item?.feedUrl || '').trim();
+        if (!feedUrl) continue;
+        if (store.subscriptions.some((s) => s.feedUrl === feedUrl)) continue;
+        const id =
+          String(item.id || '').trim() ||
+          crypto.createHash('md5').update(feedUrl).digest('hex').slice(0, 12);
+        store.subscriptions.push({
+          id,
+          title: String(item.title || 'Untitled Podcast').trim(),
+          author: String(item.author || '').trim(),
+          feedUrl,
+          artworkUrl: String(item.artworkUrl || '').trim(),
+          genre: String(item.genre || '').trim(),
+          addedAt: Date.now()
+        });
+        added += 1;
+      }
+      savePodcastStore(store);
+      return sendJson(res, 200, { added, subscriptions: store.subscriptions });
+    } catch (err) {
+      return sendJson(res, 400, { error: err.message });
+    }
+  }
+
+  if (pathname === '/api/podcasts/subscriptions' && req.method === 'DELETE') {
+    const id = urlObj.searchParams.get('id') || '';
+    const store = loadPodcastStore();
+    store.subscriptions = store.subscriptions.filter((s) => String(s.id) !== String(id));
+    savePodcastStore(store);
+    return sendJson(res, 200, { subscriptions: store.subscriptions });
+  }
+
+  if (pathname === '/api/podcasts/progress' && req.method === 'POST') {
+    try {
+      const body = await readJsonBody(req);
+      const guid = String(body.guid || '').trim();
+      if (!guid) return sendJson(res, 400, { error: 'guid is required' });
+      const store = loadPodcastStore();
+      store.progress[guid] = {
+        guid,
+        showId: String(body.showId || ''),
+        showTitle: String(body.showTitle || ''),
+        feedUrl: String(body.feedUrl || ''),
+        episodeTitle: String(body.episodeTitle || ''),
+        audioUrl: String(body.audioUrl || ''),
+        artworkUrl: String(body.artworkUrl || ''),
+        position: Math.max(0, Number(body.position || 0)),
+        duration: Math.max(0, Number(body.duration || 0)),
+        completed: Boolean(body.completed),
+        updatedAt: Date.now()
+      };
+      savePodcastStore(store);
+      return sendJson(res, 200, { ok: true });
+    } catch (err) {
+      return sendJson(res, 400, { error: err.message });
+    }
   }
 
   // Static PWA assets

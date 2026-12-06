@@ -79,7 +79,11 @@
     syncIntervalSec: 10,
     radioMetaIntervalSec: 12,
     showQuickPicks: true,
-    slskdUrl: ''
+    slskdUrl: '',
+    podcastSpeed: 1,
+    podcastSkipBack: 15,
+    podcastSkipFwd: 30,
+    showPodcastsOnHome: true
   };
 
   function loadSettings() {
@@ -229,7 +233,11 @@
     lyricsKey: '',
     syncedLines: [],
     offlineSongs: loadOfflineSongs(),
-    slskPollTimer: null
+    slskPollTimer: null,
+    podcasts: [],
+    podcastProgress: {},
+    podcastSpeed: Number(loadSettings().podcastSpeed || 1),
+    lastPodSyncAt: 0
   };
 
   // DOM helpers
@@ -359,7 +367,7 @@
     $('login-screen').classList.add('hidden');
     $('app-shell').classList.remove('hidden');
     audio.volume = parseFloat($('volume-bar').value) || 0.9;
-    await Promise.allSettled([loadPlaylistsSidebar(), loadRadios()]);
+    await Promise.allSettled([loadPlaylistsSidebar(), loadRadios(), loadPodcastState()]);
     navigate('home', null, false);
     startLibrarySync();
   }
@@ -546,6 +554,8 @@
     else if (view === 'playlist') renderPlaylist(params.id);
     else if (view === 'queue') renderQueue();
     else if (view === 'settings') renderSettings();
+    else if (view === 'podcasts') renderPodcasts();
+    else if (view === 'podcast') renderPodcastShow(params.id);
   }
 
   $('mobile-settings-btn').addEventListener('click', () => {
@@ -847,6 +857,7 @@
     state.currentItem = { type: 'song', ...song };
 
     destroyHls();
+    audio.playbackRate = 1;
     audio.src = songStreamUrl(song.id);
     audio.play().catch((err) => showToast(`Playback error: ${err.message}`));
     updatePlayerUI();
@@ -918,6 +929,7 @@
       recordRecentRadio(station.id);
     }
     destroyHls();
+    audio.playbackRate = 1;
     applyEffectiveVolume();
 
     const pref = overridePref || getStationPref(station.id);
@@ -980,6 +992,14 @@
   }
 
   function playNext() {
+    if (state.currentItem?.type === 'podcast') {
+      const fwd = Number(state.settings?.podcastSkipFwd || 30);
+      if (Number.isFinite(audio.currentTime)) {
+        audio.currentTime = Math.min(audio.duration || audio.currentTime + fwd, audio.currentTime + fwd);
+        showToast(`+${fwd}s`);
+      }
+      return;
+    }
     if (!state.queue.length || state.currentItem?.type === 'radio') return;
     if (state.repeat) {
       playSongAt(state.queueIndex);
@@ -999,6 +1019,14 @@
   }
 
   function playPrev() {
+    if (state.currentItem?.type === 'podcast') {
+      const back = Number(state.settings?.podcastSkipBack || 15);
+      if (Number.isFinite(audio.currentTime)) {
+        audio.currentTime = Math.max(0, audio.currentTime - back);
+        showToast(`-${back}s`);
+      }
+      return;
+    }
     if (!state.queue.length || state.currentItem?.type === 'radio') return;
     if (audio.currentTime > 3) {
       audio.currentTime = 0;
@@ -1028,6 +1056,7 @@
   function updatePlayerUI() {
     const item = state.currentItem;
     const isRadio = item?.type === 'radio';
+    const isPodcast = item?.type === 'podcast';
     const playing = !audio.paused && Boolean(item);
     state.isPlaying = playing;
 
@@ -1041,8 +1070,10 @@
       $('player-bar').classList.remove('is-live');
       $('player-live-pill').classList.add('hidden');
       $('player-slsk-btn').classList.add('hidden');
+      $('player-speed-btn').classList.add('hidden');
+      $('np-speed-btn').classList.add('hidden');
       $('player-title').textContent = 'Not Playing';
-      $('player-subtitle').textContent = 'Select a song or radio station';
+      $('player-subtitle').textContent = 'Select a song, podcast, or radio station';
       $('player-art').classList.add('hidden');
       $('player-art-placeholder').classList.remove('hidden');
       $('player-star-btn').classList.add('hidden');
@@ -1061,22 +1092,35 @@
           : playing
             ? 'PLAYING LIVE'
             : 'LIVE RADIO (PAUSED)'
-      : `${item.artist || 'Unknown Artist'}${item.album ? ' • ' + item.album : ''}`;
+      : isPodcast
+        ? `${item.showTitle || 'Podcast'}`
+        : `${item.artist || 'Unknown Artist'}${item.album ? ' • ' + item.album : ''}`;
 
     $('player-bar').classList.toggle('is-live', isRadio && playing);
     $('player-live-pill').classList.toggle('hidden', !(isRadio && playing));
     $('player-slsk-btn').classList.toggle('hidden', !(isRadio && radioMeta?.title));
+    $('player-speed-btn').classList.toggle('hidden', !isPodcast);
+    $('np-speed-btn').classList.toggle('hidden', !isPodcast);
+    if (isPodcast) {
+      const spd = `${Number(state.podcastSpeed || 1)}x`;
+      $('player-speed-btn').textContent = spd;
+      $('np-speed-btn').textContent = spd;
+    }
     $('player-title').textContent = title;
     $('player-subtitle').textContent = subtitle;
     $('np-title').textContent = title;
     $('np-subtitle').textContent = isRadio && radioMeta?.artist ? radioMeta.artist : subtitle;
     $('np-context').textContent = isRadio
       ? `${playing ? '● LIVE' : 'LIVE RADIO'} • ${item.name.toUpperCase()}`
-      : (item.album || 'NOW PLAYING').toUpperCase();
+      : isPodcast
+        ? `PODCAST • ${(item.showTitle || '').toUpperCase()}`
+        : (item.album || 'NOW PLAYING').toUpperCase();
 
     const art = isRadio
       ? (radioMeta?.artworkUrl || '')
-      : (item.coverArt ? coverUrl(item.coverArt, 500) : '');
+      : isPodcast
+        ? (item.artworkUrl || '')
+        : (item.coverArt ? coverUrl(item.coverArt, 500) : '');
     if (art) {
       $('player-art').src = art;
       $('player-art').classList.remove('hidden');
@@ -1091,7 +1135,7 @@
       $('np-art-placeholder').classList.remove('hidden');
     }
 
-    const showStar = !isRadio;
+    const showStar = !isRadio && !isPodcast;
     $('player-star-btn').classList.toggle('hidden', !showStar);
     $('np-star-btn').classList.toggle('hidden', !showStar);
     $('player-star-btn').classList.toggle('starred', Boolean(item.starred));
@@ -1109,15 +1153,18 @@
     if (!('mediaSession' in navigator) || !state.currentItem) return;
     const item = state.currentItem;
     const isRadio = item.type === 'radio';
+    const isPodcast = item.type === 'podcast';
     const radioMeta = isRadio ? state.radioNowPlaying : null;
     const art = isRadio
       ? (radioMeta?.artworkUrl || '/icon.svg')
-      : (item.coverArt ? coverUrl(item.coverArt, 512) : '/icon.svg');
+      : isPodcast
+        ? (item.artworkUrl || '/icon.svg')
+        : (item.coverArt ? coverUrl(item.coverArt, 512) : '/icon.svg');
 
     navigator.mediaSession.metadata = new MediaMetadata({
       title: isRadio ? (radioMeta?.title || item.name) : item.title,
-      artist: isRadio ? (radioMeta?.artist || 'Live Radio') : item.artist || 'Unknown Artist',
-      album: isRadio ? (radioMeta?.album || item.name) : item.album || '',
+      artist: isRadio ? (radioMeta?.artist || 'Live Radio') : isPodcast ? (item.showTitle || 'Podcast') : item.artist || 'Unknown Artist',
+      album: isRadio ? (radioMeta?.album || item.name) : isPodcast ? 'Naviffy Podcasts' : item.album || '',
       artwork: [{ src: art, sizes: '512x512', type: 'image/png' }]
     });
 
@@ -1125,12 +1172,28 @@
     navigator.mediaSession.setActionHandler('pause', () => audio.pause());
     navigator.mediaSession.setActionHandler('previoustrack', playPrev);
     navigator.mediaSession.setActionHandler('nexttrack', playNext);
+    try {
+      navigator.mediaSession.setActionHandler('seekbackward', isPodcast ? playPrev : null);
+      navigator.mediaSession.setActionHandler('seekforward', isPodcast ? playNext : null);
+    } catch {
+      // ignore unsupported handlers
+    }
   }
 
   // Audio events
   audio.addEventListener('play', updatePlayerUI);
-  audio.addEventListener('pause', updatePlayerUI);
-  audio.addEventListener('ended', playNext);
+  audio.addEventListener('pause', () => {
+    updatePlayerUI();
+    if (state.currentItem?.type === 'podcast') syncCurrentPodcastProgress(false);
+  });
+  audio.addEventListener('ended', () => {
+    if (state.currentItem?.type === 'podcast') {
+      syncCurrentPodcastProgress(true);
+      showToast('Episode finished');
+      return;
+    }
+    playNext();
+  });
   audio.addEventListener('timeupdate', () => {
     if (state.currentItem?.type === 'radio') return;
     const dur = audio.duration || state.currentItem?.duration || 0;
@@ -1143,6 +1206,10 @@
     $('np-time-current').textContent = formatTime(cur);
     $('np-time-total').textContent = formatTime(dur);
     highlightSyncedLyric(cur);
+    if (state.currentItem?.type === 'podcast' && Date.now() - state.lastPodSyncAt > 10000) {
+      const done = dur > 0 && cur / dur >= 0.95;
+      syncCurrentPodcastProgress(done);
+    }
   });
 
   // Player controls
@@ -1233,6 +1300,13 @@
   async function loadCurrentLyrics() {
     const box = $('np-lyrics-content');
     if (!box || !state.currentItem) return;
+    if (state.currentItem.type === 'podcast') {
+      state.lyricsKey = `pod::${state.currentItem.guid}`;
+      state.syncedLines = [];
+      const notes = state.currentItem.description || 'No show notes available for this episode.';
+      box.textContent = notes;
+      return;
+    }
     const isRadio = state.currentItem.type === 'radio';
     const artist = isRadio ? (state.radioNowPlaying?.artist || '') : (state.currentItem.artist || '');
     const title = isRadio ? (state.radioNowPlaying?.title || '') : (state.currentItem.title || '');
@@ -1742,11 +1816,31 @@
         vc.appendChild(qGrid);
       }
 
-      // Live Radio slot (shows ONLY the currently playing live station)
+      // Live Radio slot (shows last 4 played, active highlighted)
       const liveSlot = document.createElement('section');
       liveSlot.id = 'home-live-radio-slot';
       liveSlot.className = 'section home-live-wrap hidden';
       vc.appendChild(liveSlot);
+
+      // Continue Listening Podcasts (when enabled & in-progress episodes exist)
+      if (state.settings.showPodcastsOnHome !== false) {
+        const inProgress = getInProgressPodcasts().slice(0, 3);
+        if (inProgress.length) {
+          const pSec = document.createElement('section');
+          pSec.className = 'section';
+          pSec.innerHTML = `
+            <div class="section-header">
+              <h2>Continue Listening</h2>
+              <button class="btn-ghost-sm" id="home-see-podcasts">Podcasts</button>
+            </div>
+            <div class="pod-continue-grid"></div>
+          `;
+          const pGrid = pSec.querySelector('.pod-continue-grid');
+          inProgress.forEach((ep) => pGrid.appendChild(createContinuePodcastCard(ep)));
+          pSec.querySelector('#home-see-podcasts').addEventListener('click', () => navigate('podcasts'));
+          vc.appendChild(pSec);
+        }
+      }
 
       // Recently Added Albums
       if (newest.length) {
@@ -2215,6 +2309,62 @@
         </div>
 
         <div class="settings-card">
+          <h3>Podcasts</h3>
+          <div class="settings-row">
+            <div>
+              <div class="settings-label">Default Playback Speed</div>
+              <div class="settings-desc">Applied when starting any podcast episode</div>
+            </div>
+            <select id="setting-pod-speed" class="settings-select">
+              <option value="1"${Number(s.podcastSpeed || 1) === 1 ? ' selected' : ''}>1.0x</option>
+              <option value="1.25"${Number(s.podcastSpeed) === 1.25 ? ' selected' : ''}>1.25x</option>
+              <option value="1.5"${Number(s.podcastSpeed) === 1.5 ? ' selected' : ''}>1.5x</option>
+              <option value="1.75"${Number(s.podcastSpeed) === 1.75 ? ' selected' : ''}>1.75x</option>
+              <option value="2"${Number(s.podcastSpeed) === 2 ? ' selected' : ''}>2.0x</option>
+            </select>
+          </div>
+          <div class="settings-row">
+            <div>
+              <div class="settings-label">Skip Back / Forward</div>
+              <div class="settings-desc">Seconds jumped by Prev / Next &amp; CarPlay controls</div>
+            </div>
+            <div style="display:flex;gap:6px">
+              <select id="setting-pod-back" class="settings-select" title="Skip Back">
+                <option value="10"${Number(s.podcastSkipBack) === 10 ? ' selected' : ''}>-10s</option>
+                <option value="15"${Number(s.podcastSkipBack || 15) === 15 ? ' selected' : ''}>-15s</option>
+                <option value="30"${Number(s.podcastSkipBack) === 30 ? ' selected' : ''}>-30s</option>
+              </select>
+              <select id="setting-pod-fwd" class="settings-select" title="Skip Forward">
+                <option value="15"${Number(s.podcastSkipFwd) === 15 ? ' selected' : ''}>+15s</option>
+                <option value="30"${Number(s.podcastSkipFwd || 30) === 30 ? ' selected' : ''}>+30s</option>
+                <option value="45"${Number(s.podcastSkipFwd) === 45 ? ' selected' : ''}>+45s</option>
+              </select>
+            </div>
+          </div>
+          <div class="settings-row">
+            <div>
+              <div class="settings-label">Show Continue Listening on Home</div>
+              <div class="settings-desc">Display unfinished podcast episodes on Home</div>
+            </div>
+            <select id="setting-pod-home" class="settings-select">
+              <option value="true"${s.showPodcastsOnHome !== false ? ' selected' : ''}>Shown</option>
+              <option value="false"${s.showPodcastsOnHome === false ? ' selected' : ''}>Hidden</option>
+            </select>
+          </div>
+          <div class="settings-row">
+            <div>
+              <div class="settings-label">OPML Subscriptions</div>
+              <div class="settings-desc">Import from or export to Apple Podcasts, Overcast, Pocket Casts</div>
+            </div>
+            <div style="display:flex;gap:6px">
+              <input type="file" id="opml-file-input" accept=".opml,.xml" class="hidden" />
+              <button id="setting-opml-import" class="btn-ghost-sm">Import</button>
+              <button id="setting-opml-export" class="btn-ghost-sm">Export</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="settings-card">
           <h3>Interface &amp; Data</h3>
           <div class="settings-row">
             <div>
@@ -2307,6 +2457,81 @@
       const val = $('setting-slskd-url').value.trim().replace(/\/+$/, '');
       saveSettings({ slskdUrl: val });
       showToast(val ? 'Soulseek URL saved' : 'Using default Soulseek URL');
+    });
+
+    $('setting-pod-speed').addEventListener('change', (e) => {
+      const spd = Number(e.target.value);
+      state.podcastSpeed = spd;
+      saveSettings({ podcastSpeed: spd });
+      if (state.currentItem?.type === 'podcast') {
+        audio.playbackRate = spd;
+        updatePlayerUI();
+      }
+      showToast(`Default podcast speed: ${spd}x`);
+    });
+
+    $('setting-pod-back').addEventListener('change', (e) => {
+      saveSettings({ podcastSkipBack: Number(e.target.value) });
+      showToast(`Skip back set to -${e.target.value}s`);
+    });
+
+    $('setting-pod-fwd').addEventListener('change', (e) => {
+      saveSettings({ podcastSkipFwd: Number(e.target.value) });
+      showToast(`Skip forward set to +${e.target.value}s`);
+    });
+
+    $('setting-pod-home').addEventListener('change', (e) => {
+      saveSettings({ showPodcastsOnHome: e.target.value === 'true' });
+      showToast('Home podcast setting updated');
+    });
+
+    $('setting-opml-import').addEventListener('click', () => $('opml-file-input').click());
+    $('opml-file-input').addEventListener('change', async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      try {
+        const text = await file.text();
+        const items = [];
+        const re = /<outline\b[^>]*xmlUrl=["']([^"']+)["'][^>]*>/gi;
+        let m;
+        while ((m = re.exec(text)) !== null) {
+          const tag = m[0];
+          const feedUrl = m[1].trim();
+          const title = (tag.match(/(?:text|title)=["']([^"']+)["']/i)?.[1] || 'Imported Podcast').trim();
+          items.push({ title, feedUrl });
+        }
+        if (!items.length) {
+          showToast('No podcast RSS feeds found in OPML file');
+          return;
+        }
+        const res = await fetch('/api/podcasts/subscriptions', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ items })
+        }).then((r) => r.json());
+        state.podcasts = res.subscriptions || state.podcasts;
+        showToast(`Imported ${res.added || 0} podcast(s)!`);
+      } catch (err) {
+        showToast(`OPML import failed: ${err.message}`);
+      }
+    });
+
+    $('setting-opml-export').addEventListener('click', () => {
+      const outlines = state.podcasts
+        .map(
+          (p) =>
+            `      <outline type="rss" text="${escapeHtml(p.title)}" title="${escapeHtml(p.title)}" xmlUrl="${escapeHtml(p.feedUrl)}" />`
+        )
+        .join('\n');
+      const opml = `<?xml version="1.0" encoding="UTF-8"?>\n<opml version="2.0">\n  <head><title>Naviffy Podcasts</title></head>\n  <body>\n    <outline text="Podcasts">\n${outlines}\n    </outline>\n  </body>\n</opml>\n`;
+      const blob = new Blob([opml], { type: 'text/xml' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'naviffy-podcasts.opml';
+      a.click();
+      URL.revokeObjectURL(url);
+      showToast(`Exported ${state.podcasts.length} podcast(s)`);
     });
 
     $('setting-quickpicks').addEventListener('change', (e) => {
@@ -2758,6 +2983,394 @@
       loadPlaylistsSidebar();
     } catch (err) {
       showToast(`Create failed: ${err.message}`);
+    }
+  });
+
+  // --- Podcasts Engine, Views & Modal ---
+  async function loadPodcastState() {
+    try {
+      const data = await fetch('/api/podcasts/state').then((r) => r.json());
+      state.podcasts = Array.isArray(data.subscriptions) ? data.subscriptions : [];
+      state.podcastProgress = data.progress && typeof data.progress === 'object' ? data.progress : {};
+    } catch {
+      // ignore offline errors
+    }
+  }
+
+  function getInProgressPodcasts() {
+    return Object.values(state.podcastProgress || {})
+      .filter((p) => p && !p.completed && p.position > 5 && p.audioUrl)
+      .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  }
+
+  async function syncCurrentPodcastProgress(completed = false) {
+    const item = state.currentItem;
+    if (!item || item.type !== 'podcast') return;
+    state.lastPodSyncAt = Date.now();
+    const pos = Math.floor(audio.currentTime || 0);
+    const dur = Math.floor(audio.duration || item.duration || 0);
+    const payload = {
+      guid: item.guid,
+      showId: item.showId || '',
+      showTitle: item.showTitle || '',
+      feedUrl: item.feedUrl || '',
+      episodeTitle: item.title || '',
+      audioUrl: item.audioUrl || '',
+      artworkUrl: item.artworkUrl || '',
+      position: completed ? dur : pos,
+      duration: dur,
+      completed: Boolean(completed)
+    };
+    state.podcastProgress[item.guid] = { ...payload, updatedAt: Date.now() };
+    try {
+      await fetch('/api/podcasts/progress', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+    } catch {
+      // ignore offline errors
+    }
+  }
+
+  function cyclePodcastSpeed() {
+    const speeds = [1, 1.25, 1.5, 1.75, 2];
+    const idx = speeds.indexOf(Number(state.podcastSpeed || 1));
+    const next = speeds[(idx + 1) % speeds.length];
+    state.podcastSpeed = next;
+    saveSettings({ podcastSpeed: next });
+    if (state.currentItem?.type === 'podcast') {
+      audio.playbackRate = next;
+      updatePlayerUI();
+    }
+    showToast(`Speed: ${next}x`);
+  }
+
+  $('player-speed-btn').addEventListener('click', (e) => { e.stopPropagation(); cyclePodcastSpeed(); });
+  $('np-speed-btn').addEventListener('click', cyclePodcastSpeed);
+
+  function playPodcastEpisode(ep, show) {
+    stopRadioMetadataPolling();
+    state.radioNowPlaying = null;
+    destroyHls();
+
+    const saved = state.podcastProgress[ep.guid];
+    const resumeAt = saved && !saved.completed && saved.position > 5 ? saved.position : 0;
+
+    state.currentItem = {
+      type: 'podcast',
+      guid: ep.guid,
+      title: ep.title || ep.episodeTitle || 'Episode',
+      audioUrl: ep.audioUrl,
+      duration: ep.duration || saved?.duration || 0,
+      description: ep.description || '',
+      artworkUrl: ep.artworkUrl || show?.artworkUrl || '',
+      showId: show?.id || ep.showId || '',
+      showTitle: show?.title || ep.showTitle || 'Podcast',
+      feedUrl: show?.feedUrl || ep.feedUrl || ''
+    };
+
+    audio.src = `/api/radio-proxy?url=${encodeURIComponent(ep.audioUrl)}`;
+    audio.playbackRate = Number(state.podcastSpeed || 1);
+
+    const onLoaded = () => {
+      audio.removeEventListener('loadedmetadata', onLoaded);
+      if (resumeAt > 0 && (!audio.duration || resumeAt < audio.duration - 10)) {
+        audio.currentTime = resumeAt;
+      }
+      audio.playbackRate = Number(state.podcastSpeed || 1);
+    };
+    audio.addEventListener('loadedmetadata', onLoaded);
+
+    audio.play().catch((err) => showToast(`Podcast playback error: ${err.message}`));
+    updatePlayerUI();
+    updateMediaSession();
+  }
+
+  function createContinuePodcastCard(prog) {
+    const card = document.createElement('div');
+    card.className = 'pod-continue-card';
+    const pct = prog.duration > 0 ? Math.min(100, Math.round((prog.position / prog.duration) * 100)) : 0;
+    const rem = prog.duration > 0 ? `${formatTime(Math.max(0, prog.duration - prog.position))} left` : formatTime(prog.position);
+    card.innerHTML = `
+      <img class="pod-continue-art" src="${escapeHtml(prog.artworkUrl || '/icon.svg')}" alt="" />
+      <div class="pod-continue-info">
+        <div class="pod-continue-title">${escapeHtml(prog.episodeTitle)}</div>
+        <div class="pod-continue-show">${escapeHtml(prog.showTitle)} • ${rem}</div>
+        <div class="pod-progress-track"><div class="pod-progress-fill" style="width:${pct}%"></div></div>
+      </div>
+    `;
+    card.addEventListener('click', () => {
+      playPodcastEpisode(
+        {
+          guid: prog.guid,
+          title: prog.episodeTitle,
+          audioUrl: prog.audioUrl,
+          duration: prog.duration,
+          artworkUrl: prog.artworkUrl
+        },
+        { id: prog.showId, title: prog.showTitle, feedUrl: prog.feedUrl, artworkUrl: prog.artworkUrl }
+      );
+    });
+    return card;
+  }
+
+  async function renderPodcasts() {
+    $('topbar-title').textContent = 'Podcasts';
+    const vc = $('view-container');
+    await loadPodcastState();
+
+    vc.innerHTML = `
+      <div class="section-header">
+        <h2>Your Podcasts</h2>
+        <button id="open-add-podcast" class="btn-primary" style="padding:9px 16px;font-size:13px">+ Add Podcast</button>
+      </div>
+      <div id="pod-continue-wrap"></div>
+      <div id="pod-subs-wrap"></div>
+    `;
+
+    $('open-add-podcast').addEventListener('click', () => {
+      $('pod-rss-error').classList.add('hidden');
+      setPodcastModalTab('search');
+      $('podcast-modal').classList.remove('hidden');
+      setTimeout(() => $('pod-search-input')?.focus(), 40);
+    });
+
+    const inProg = getInProgressPodcasts().slice(0, 6);
+    if (inProg.length) {
+      const cw = $('pod-continue-wrap');
+      cw.innerHTML = `<section class="section"><div class="section-header"><h2>Continue Listening</h2></div><div class="pod-continue-grid"></div></section>`;
+      const grid = cw.querySelector('.pod-continue-grid');
+      inProg.forEach((p) => grid.appendChild(createContinuePodcastCard(p)));
+    }
+
+    const sw = $('pod-subs-wrap');
+    if (!state.podcasts.length) {
+      sw.innerHTML = `
+        <div class="empty-state">
+          <h3>No podcasts yet</h3>
+          <p>Tap <strong>+ Add Podcast</strong> to search millions of shows or paste an RSS feed URL.</p>
+        </div>
+      `;
+      return;
+    }
+
+    sw.innerHTML = '<div class="card-grid"></div>';
+    const grid = sw.querySelector('.card-grid');
+    state.podcasts.forEach((show) => {
+      const card = document.createElement('div');
+      card.className = 'media-card';
+      card.innerHTML = `
+        <div class="media-card-art-wrap">
+          <img class="media-card-art" src="${escapeHtml(show.artworkUrl || '/icon.svg')}" loading="lazy" alt="" />
+        </div>
+        <div class="media-card-title">${escapeHtml(show.title)}</div>
+        <div class="media-card-sub">${escapeHtml(show.author || show.genre || 'Podcast')}</div>
+      `;
+      card.addEventListener('click', () => navigate('podcast', { id: show.id }));
+      grid.appendChild(card);
+    });
+  }
+
+  async function renderPodcastShow(showId) {
+    const vc = $('view-container');
+    const show = state.podcasts.find((p) => String(p.id) === String(showId));
+    if (!show) {
+      vc.innerHTML = '<div class="empty-state"><h3>Podcast not found</h3></div>';
+      return;
+    }
+    $('topbar-title').textContent = show.title;
+    vc.innerHTML = '<p style="color:var(--text-secondary)">Loading episodes...</p>';
+
+    try {
+      const feed = await fetch(`/api/podcasts/feed?url=${encodeURIComponent(show.feedUrl)}`).then((r) => r.json());
+      if (feed.error) throw new Error(feed.detail || feed.error);
+      const episodes = feed.episodes || [];
+      const art = feed.artworkUrl || show.artworkUrl || '/icon.svg';
+
+      vc.innerHTML = `
+        <div class="detail-hero">
+          <img class="detail-art" src="${escapeHtml(art)}" alt="" />
+          <div class="detail-meta">
+            <div class="detail-type">Podcast</div>
+            <h1 class="detail-title">${escapeHtml(feed.title || show.title)}</h1>
+            <div class="detail-sub">${escapeHtml(feed.author || show.author || '')} • ${episodes.length} episodes</div>
+            <div class="detail-actions">
+              ${episodes.length ? '<button id="pod-play-latest" class="btn-primary">Play Latest</button>' : ''}
+              <button id="pod-unsub-btn" class="btn-secondary">Unsubscribe</button>
+            </div>
+          </div>
+        </div>
+        <div class="episode-list" id="pod-ep-list"></div>
+      `;
+
+      if (episodes.length) {
+        $('pod-play-latest').addEventListener('click', () => playPodcastEpisode(episodes[0], show));
+      }
+      $('pod-unsub-btn').addEventListener('click', async () => {
+        if (!confirm(`Unsubscribe from "${show.title}"?`)) return;
+        const res = await fetch(`/api/podcasts/subscriptions?id=${encodeURIComponent(show.id)}`, { method: 'DELETE' }).then((r) => r.json());
+        state.podcasts = res.subscriptions || [];
+        showToast(`Unsubscribed from ${show.title}`);
+        navigate('podcasts', null, false);
+      });
+
+      const list = $('pod-ep-list');
+      episodes.forEach((ep) => {
+        const prog = state.podcastProgress[ep.guid];
+        const isActive = state.currentItem?.type === 'podcast' && state.currentItem.guid === ep.guid;
+        const pct = prog && prog.duration > 0 ? Math.min(100, Math.round((prog.position / prog.duration) * 100)) : 0;
+        const dateStr = ep.pubDate ? new Date(ep.pubDate).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' }) : '';
+        const durStr = ep.duration ? formatTime(ep.duration) : '';
+
+        const row = document.createElement('div');
+        row.className = `episode-row${isActive ? ' active' : ''}`;
+        row.innerHTML = `
+          <div class="episode-info">
+            <div class="episode-title">${escapeHtml(ep.title)}</div>
+            <div class="episode-meta">
+              ${dateStr ? `<span>${escapeHtml(dateStr)}</span>` : ''}
+              ${durStr ? `<span>${durStr}</span>` : ''}
+              ${prog?.completed ? '<span class="played-pill">Played ✓</span>' : prog?.position > 5 ? `<span class="played-pill">${formatTime(prog.position)} played</span>` : ''}
+            </div>
+            ${ep.description ? `<div class="episode-desc">${escapeHtml(ep.description)}</div>` : ''}
+            ${pct > 0 && !prog?.completed ? `<div class="pod-progress-track" style="max-width:260px"><div class="pod-progress-fill" style="width:${pct}%"></div></div>` : ''}
+          </div>
+          <div class="episode-actions">
+            <button type="button" class="btn-primary ep-play-btn" style="padding:7px 14px;font-size:12px">${prog?.position > 5 && !prog?.completed ? 'Resume' : 'Play'}</button>
+            <button type="button" class="copy-btn ep-played-btn" title="Toggle Played">${prog?.completed ? 'Unplayed' : '✓'}</button>
+          </div>
+        `;
+        row.querySelector('.ep-play-btn').addEventListener('click', () => playPodcastEpisode(ep, show));
+        row.querySelector('.ep-played-btn').addEventListener('click', async () => {
+          const nextDone = !prog?.completed;
+          await fetch('/api/podcasts/progress', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              guid: ep.guid,
+              showId: show.id,
+              showTitle: show.title,
+              feedUrl: show.feedUrl,
+              episodeTitle: ep.title,
+              audioUrl: ep.audioUrl,
+              artworkUrl: ep.artworkUrl || art,
+              position: nextDone ? ep.duration || 0 : 0,
+              duration: ep.duration || 0,
+              completed: nextDone
+            })
+          });
+          await loadPodcastState();
+          renderPodcastShow(showId);
+        });
+        list.appendChild(row);
+      });
+    } catch (err) {
+      vc.innerHTML = `<div class="empty-state"><h3>Couldn't load podcast</h3><p>${escapeHtml(err.message)}</p></div>`;
+    }
+  }
+
+  function setPodcastModalTab(tab) {
+    const isSearch = tab === 'search';
+    $('pod-tab-search').classList.toggle('active', isSearch);
+    $('pod-tab-rss').classList.toggle('active', !isSearch);
+    $('pod-search-pane').classList.toggle('hidden', !isSearch);
+    $('pod-rss-form').classList.toggle('hidden', isSearch);
+  }
+
+  $('pod-tab-search').addEventListener('click', () => setPodcastModalTab('search'));
+  $('pod-tab-rss').addEventListener('click', () => setPodcastModalTab('rss'));
+  $('podcast-modal-close').addEventListener('click', () => $('podcast-modal').classList.add('hidden'));
+  $('podcast-modal').addEventListener('click', (e) => {
+    if (e.target.id === 'podcast-modal') $('podcast-modal').classList.add('hidden');
+  });
+
+  async function runPodcastDirectorySearch() {
+    const q = $('pod-search-input').value.trim();
+    const out = $('pod-search-results');
+    if (!q) return;
+    out.innerHTML = '<div class="radio-dir-empty">Searching podcasts...</div>';
+    try {
+      const data = await fetch(`/api/podcasts/search?q=${encodeURIComponent(q)}`).then((r) => r.json());
+      const list = data.podcasts || [];
+      if (!list.length) {
+        out.innerHTML = '<div class="radio-dir-empty">No podcasts found. Try another keyword or Manual RSS URL.</div>';
+        return;
+      }
+      out.innerHTML = '';
+      list.forEach((pod) => {
+        const already = state.podcasts.some((s) => s.feedUrl === pod.feedUrl);
+        const item = document.createElement('div');
+        item.className = 'radio-dir-item';
+        item.innerHTML = `
+          <img src="${escapeHtml(pod.artworkUrl || '/icon.svg')}" style="width:42px;height:42px;border-radius:8px;object-fit:cover;flex-shrink:0" alt="" />
+          <div class="radio-dir-info">
+            <div class="radio-dir-name">${escapeHtml(pod.title)}</div>
+            <div class="radio-dir-meta">${escapeHtml([pod.author, pod.genre].filter(Boolean).join(' • '))}</div>
+          </div>
+          <button type="button" class="radio-dir-add"${already ? ' disabled' : ''}>${already ? 'Subscribed ✓' : '+ Subscribe'}</button>
+        `;
+        const btn = item.querySelector('.radio-dir-add');
+        btn.addEventListener('click', async () => {
+          btn.disabled = true;
+          btn.textContent = 'Adding...';
+          try {
+            const res = await fetch('/api/podcasts/subscriptions', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(pod)
+            }).then((r) => r.json());
+            state.podcasts = res.subscriptions || state.podcasts;
+            btn.textContent = 'Subscribed ✓';
+            showToast(`Subscribed to ${pod.title}`);
+            if (state.view === 'podcasts') renderPodcasts();
+          } catch (err) {
+            btn.disabled = false;
+            btn.textContent = '+ Subscribe';
+            showToast(`Subscribe failed: ${err.message}`);
+          }
+        });
+        out.appendChild(item);
+      });
+    } catch (err) {
+      out.innerHTML = `<div class="radio-dir-empty">Search failed: ${escapeHtml(err.message)}</div>`;
+    }
+  }
+
+  $('pod-search-btn').addEventListener('click', runPodcastDirectorySearch);
+  $('pod-search-input').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      runPodcastDirectorySearch();
+    }
+  });
+
+  $('pod-rss-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const errEl = $('pod-rss-error');
+    errEl.classList.add('hidden');
+    const feedUrl = $('pod-rss-url').value.trim();
+    try {
+      const feed = await fetch(`/api/podcasts/feed?url=${encodeURIComponent(feedUrl)}`).then((r) => r.json());
+      if (feed.error) throw new Error(feed.detail || feed.error);
+      const res = await fetch('/api/podcasts/subscriptions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: feed.title,
+          author: feed.author,
+          feedUrl,
+          artworkUrl: feed.artworkUrl
+        })
+      }).then((r) => r.json());
+      state.podcasts = res.subscriptions || state.podcasts;
+      $('pod-rss-form').reset();
+      $('podcast-modal').classList.add('hidden');
+      showToast(`Subscribed to ${feed.title}`);
+      renderPodcasts();
+    } catch (err) {
+      errEl.textContent = err.message;
+      errEl.classList.remove('hidden');
     }
   });
 
