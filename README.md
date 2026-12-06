@@ -8,10 +8,12 @@ Designed to run effortlessly on a **Raspberry Pi**, home server, or local machin
 
 - **Full Navidrome Music Library:** Home, Recently Added, Jump Back In, Albums, Artists, Playlists, Favorites, Search, and Play Queue.
 - **Live Radio Hub:**
-  - Colorful 1-tap radio cards with **+ Add Station** and delete synced directly to Navidrome.
+  - Colorful 1-tap radio cards with **Pin to Top**, **+ Add Station** (built-in **Radio Browser** directory search or manual URL), and delete synced directly to Navidrome.
   - **Live Song & Artist Metadata:** Automatically reads ICY (Icecast/Shoutcast) `StreamTitle` tags and HLS/ID3 stream metadata and displays the current song and artist in the player bar, active radio card, full-screen Now Playing sheet, and Lock Screen / CarPlay.
-  - **Live Playing Indicators:** Highlights the active station with a glowing ring, pulsing `PLAYING LIVE` badge, and animated equalizer bars.
+  - **Recently Heard on Radio:** Logs detected radio tracks with 1-click **Copy** (`Artist - Title`) for quick lookup or downloading.
+  - **Live Playing Indicators:** Highlights the active station with a glowing ring, pulsing `PLAYING LIVE` badge, and animated equalizer bars, and surfaces only the currently playing station on Home.
   - **Built-in Stream Proxy:** Plays MP3, AAC, and HLS (`.m3u8`) streams (native HLS on Safari/iOS, `hls.js` on Chrome/Firefox/Edge) while avoiding CORS and mixed-content issues.
+- **Settings & Controls:** Manage server connection status, trigger on-demand Navidrome library rescans, choose streaming quality (`Original / Lossless`, `320k`, `192k`, `128k`), and customize auto-sync & metadata polling intervals.
 - **Automatic Library Sync:** Polls Navidrome's scan status while open (and immediately when switching back to the app) so newly imported music appears automatically without reloading.
 - **Mobile & CarPlay Ready:** Responsive desktop sidebar, mobile bottom navigation, full-screen Now Playing sheet, and Media Session API lock-screen controls.
 - **Zero npm Dependencies:** Built purely with Node.js built-in modules (`http`, `https`, `fs`, `path`, `crypto`) and vanilla HTML/CSS/JavaScript.

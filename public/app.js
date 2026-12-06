@@ -1,5 +1,100 @@
 (() => {
   const STORAGE_KEY = 'navify_auth_v1';
+  const SETTINGS_KEY = 'navify_settings_v1';
+  const PINNED_RADIOS_KEY = 'navify_pinned_radios_v1';
+  const RADIO_HISTORY_KEY = 'navify_radio_history_v1';
+
+  const DEFAULT_SETTINGS = {
+    maxBitRate: '0', // '0' = Original / Lossless
+    syncIntervalSec: 10,
+    radioMetaIntervalSec: 12,
+    showQuickPicks: true
+  };
+
+  function loadSettings() {
+    try {
+      const raw = JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}');
+      return { ...DEFAULT_SETTINGS, ...raw };
+    } catch {
+      return { ...DEFAULT_SETTINGS };
+    }
+  }
+
+  function saveSettings(next) {
+    state.settings = { ...state.settings, ...next };
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify(state.settings));
+  }
+
+  function loadPinnedRadios() {
+    try {
+      const arr = JSON.parse(localStorage.getItem(PINNED_RADIOS_KEY) || '[]');
+      return Array.isArray(arr) ? arr.map(String) : [];
+    } catch {
+      return [];
+    }
+  }
+
+  function savePinnedRadios(ids) {
+    state.pinnedRadioIds = ids;
+    localStorage.setItem(PINNED_RADIOS_KEY, JSON.stringify(ids));
+  }
+
+  function togglePinRadio(stationId) {
+    const id = String(stationId);
+    const exists = state.pinnedRadioIds.includes(id);
+    const next = exists
+      ? state.pinnedRadioIds.filter((x) => x !== id)
+      : [id, ...state.pinnedRadioIds];
+    savePinnedRadios(next);
+    showToast(exists ? 'Station unpinned' : 'Station pinned to top');
+    if (state.view === 'radio') renderRadio();
+  }
+
+  function loadRadioHistory() {
+    try {
+      const arr = JSON.parse(localStorage.getItem(RADIO_HISTORY_KEY) || '[]');
+      return Array.isArray(arr) ? arr : [];
+    } catch {
+      return [];
+    }
+  }
+
+  function recordRadioTrack(meta, stationName) {
+    if (!meta || !meta.title) return;
+    const key = `${meta.artist || ''}::${meta.title}`.toLowerCase();
+    const list = state.radioHistory.slice();
+    if (list.length && `${list[0].artist || ''}::${list[0].title}`.toLowerCase() === key) {
+      return;
+    }
+    list.unshift({
+      title: meta.title,
+      artist: meta.artist || '',
+      raw: meta.artist ? `${meta.artist} - ${meta.title}` : meta.title,
+      station: stationName || 'Live Radio',
+      ts: Date.now()
+    });
+    state.radioHistory = list.slice(0, 25);
+    localStorage.setItem(RADIO_HISTORY_KEY, JSON.stringify(state.radioHistory));
+    if (state.view === 'radio') renderRadioHistoryList();
+  }
+
+  function clearRadioHistory() {
+    state.radioHistory = [];
+    localStorage.removeItem(RADIO_HISTORY_KEY);
+    if (state.view === 'radio') renderRadioHistoryList();
+    showToast('Radio track history cleared');
+  }
+
+  function formatRelativeTime(ts) {
+    const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+    if (diffSec < 60) return 'just now';
+    const m = Math.floor(diffSec / 60);
+    if (m < 60) return `${m}m ago`;
+    const h = Math.floor(m / 60);
+    if (h < 24) return `${h}h ago`;
+    return `${Math.floor(h / 24)}d ago`;
+  }
+
   const RADIO_GRADIENTS = [
     'linear-gradient(135deg, #1db954 0%, #0f5f2c 100%)',
     'linear-gradient(135deg, #e13300 0%, #7a1c00 100%)',
@@ -31,7 +126,10 @@
     wasScanning: false,
     syncTimer: null,
     radioNowPlaying: null,
-    radioMetaTimer: null
+    radioMetaTimer: null,
+    settings: loadSettings(),
+    pinnedRadioIds: loadPinnedRadios(),
+    radioHistory: loadRadioHistory()
   };
 
   // DOM helpers
@@ -110,7 +208,13 @@
   }
 
   function songStreamUrl(id) {
-    return buildSubsonicUrl('stream', { id });
+    const params = { id };
+    const br = Number(state.settings?.maxBitRate || 0);
+    if (br > 0) {
+      params.maxBitRate = br;
+      params.format = 'mp3';
+    }
+    return buildSubsonicUrl('stream', params);
   }
 
   // --- Authentication ---
@@ -254,11 +358,13 @@
 
   function startLibrarySync() {
     stopLibrarySync();
+    const sec = Number(state.settings?.syncIntervalSec ?? 10);
+    if (!sec || sec <= 0) return;
     state.libraryCount = null;
     state.lastScan = null;
     state.wasScanning = false;
     checkLibraryUpdates();
-    state.syncTimer = setInterval(checkLibraryUpdates, 10000);
+    state.syncTimer = setInterval(checkLibraryUpdates, sec * 1000);
   }
 
   function stopLibrarySync() {
@@ -333,7 +439,13 @@
     else if (view === 'artist') renderArtist(params.id);
     else if (view === 'playlist') renderPlaylist(params.id);
     else if (view === 'queue') renderQueue();
+    else if (view === 'settings') renderSettings();
   }
+
+  $('mobile-settings-btn').addEventListener('click', () => {
+    state.history = [];
+    navigate('settings', null, false);
+  });
 
   $('back-btn').addEventListener('click', () => {
     const prev = state.history.pop();
@@ -380,6 +492,9 @@
         };
       }
       if (nextRaw !== prevRaw) {
+        if (state.radioNowPlaying?.title) {
+          recordRadioTrack(state.radioNowPlaying, station.name);
+        }
         updatePlayerUI();
         updateMediaSession();
       }
@@ -391,12 +506,14 @@
   function startRadioMetadataPolling(station) {
     stopRadioMetadataPolling();
     state.radioNowPlaying = null;
+    const sec = Number(state.settings?.radioMetaIntervalSec ?? 12);
+    if (!sec || sec <= 0) return;
     fetchRadioNowPlaying(station);
     state.radioMetaTimer = setInterval(() => {
       if (!audio.paused && state.currentItem?.type === 'radio' && state.currentItem.id === station.id) {
         fetchRadioNowPlaying(station);
       }
-    }, 12000);
+    }, sec * 1000);
   }
 
   function stopPlayback() {
@@ -467,6 +584,7 @@
             }
             if (title) {
               state.radioNowPlaying = { title, artist, raw: artist ? `${artist} - ${title}` : title };
+              recordRadioTrack(state.radioNowPlaying, station.name);
               updatePlayerUI();
               updateMediaSession();
             }
@@ -737,7 +855,36 @@
     return card;
   }
 
+  function updateHomeLiveRadioSlot() {
+    const slot = $('home-live-radio-slot');
+    if (!slot) return;
+    const isRadioPlaying = state.currentItem?.type === 'radio' && !audio.paused;
+    if (!isRadioPlaying) {
+      slot.innerHTML = '';
+      slot.classList.add('hidden');
+      return;
+    }
+    const station = state.currentItem;
+    const existing = slot.querySelector('.radio-card');
+    if (!existing || existing.dataset.radioId !== String(station.id)) {
+      slot.innerHTML = `
+        <div class="section-header">
+          <h2>On Air Now</h2>
+          <button class="btn-ghost-sm" id="home-see-radio">All stations</button>
+        </div>
+      `;
+      const idx = Math.max(0, state.radios.findIndex((r) => String(r.id) === String(station.id)));
+      slot.appendChild(createRadioCard(station, idx));
+      slot.querySelector('#home-see-radio').addEventListener('click', () => navigate('radio'));
+    }
+    slot.classList.remove('hidden');
+  }
+
   function syncActiveRadioCards() {
+    if (state.view === 'home') {
+      updateHomeLiveRadioSlot();
+    }
+
     const activeRadioId =
       state.currentItem?.type === 'radio' && !audio.paused ? String(state.currentItem.id) : null;
     const meta = state.radioNowPlaying;
@@ -771,24 +918,25 @@
         }
       }
     });
-
-    document.querySelectorAll('.quick-card[data-radio-id]').forEach((btn) => {
-      const isPlaying = activeRadioId !== null && btn.dataset.radioId === activeRadioId;
-      btn.classList.toggle('is-playing', isPlaying);
-    });
   }
 
   function createRadioCard(station, idx) {
     const card = document.createElement('div');
+    const isPinned = state.pinnedRadioIds.includes(String(station.id));
     card.className = 'radio-card';
     card.dataset.radioId = String(station.id);
     card.style.background = RADIO_GRADIENTS[idx % RADIO_GRADIENTS.length];
     card.innerHTML = `
       <div class="radio-card-top">
         <span class="live-badge">RADIO</span>
-        <button class="radio-delete-btn" title="Remove station" aria-label="Remove station">
-          <svg viewBox="0 0 24 24"><path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
-        </button>
+        <div class="radio-card-actions">
+          <button class="radio-pin-btn${isPinned ? ' pinned' : ''}" title="${isPinned ? 'Unpin station' : 'Pin station to top'}" aria-label="Pin station">
+            <svg viewBox="0 0 24 24"><path d="M12 17.27L18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z"/></svg>
+          </button>
+          <button class="radio-delete-btn" title="Remove station" aria-label="Remove station">
+            <svg viewBox="0 0 24 24"><path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+          </button>
+        </div>
       </div>
       <div>
         <div class="radio-card-name">${escapeHtml(station.name)}</div>
@@ -797,6 +945,10 @@
       </div>
     `;
     card.addEventListener('click', () => playRadioStation(station));
+    card.querySelector('.radio-pin-btn').addEventListener('click', (e) => {
+      e.stopPropagation();
+      togglePinRadio(station.id);
+    });
     card.querySelector('.radio-delete-btn').addEventListener('click', async (e) => {
       e.stopPropagation();
       if (!confirm(`Delete "${station.name}" from Navidrome?`)) return;
@@ -864,55 +1016,28 @@
 
       vc.innerHTML = `<div class="greeting">${getGreeting()}</div>`;
 
-      // Quick Picks (top radios + recent albums)
-      const quickItems = [
-        ...state.radios.slice(0, 2).map((r) => ({ kind: 'radio', data: r })),
-        ...recent.slice(0, 4).map((a) => ({ kind: 'album', data: a }))
-      ];
-
-      if (quickItems.length) {
+      // Quick Picks (recent albums only)
+      if (state.settings.showQuickPicks && recent.length) {
         const qGrid = document.createElement('div');
         qGrid.className = 'quick-grid';
-        quickItems.forEach((item) => {
+        recent.slice(0, 6).forEach((album) => {
           const btn = document.createElement('button');
           btn.className = 'quick-card';
-          if (item.kind === 'radio') {
-            btn.dataset.radioId = String(item.data.id);
-            btn.innerHTML = `
-              <div class="quick-card-art">
-                <svg viewBox="0 0 24 24"><path d="M3.24 6.15C2.51 6.43 2 7.17 2 8v12a2 2 0 002 2h16a2 2 0 002-2V8a2 2 0 00-2-2H8.3l8.26-3.34L15.88 1 3.24 6.15zM7 20a3 3 0 110-6 3 3 0 010 6z"/></svg>
-              </div>
-              <div class="quick-card-title">${escapeHtml(item.data.name)}</div>
-            `;
-            btn.addEventListener('click', () => playRadioStation(item.data));
-          } else {
-            btn.innerHTML = `
-              <img class="quick-card-art" src="${coverUrl(item.data.coverArt || item.data.id, 150)}" alt="" />
-              <div class="quick-card-title">${escapeHtml(item.data.name)}</div>
-            `;
-            btn.addEventListener('click', () => navigate('album', { id: item.data.id }));
-          }
+          btn.innerHTML = `
+            <img class="quick-card-art" src="${coverUrl(album.coverArt || album.id, 150)}" alt="" />
+            <div class="quick-card-title">${escapeHtml(album.name)}</div>
+          `;
+          btn.addEventListener('click', () => navigate('album', { id: album.id }));
           qGrid.appendChild(btn);
         });
         vc.appendChild(qGrid);
       }
 
-      // Live Radio section
-      if (state.radios.length) {
-        const sec = document.createElement('section');
-        sec.className = 'section';
-        sec.innerHTML = `
-          <div class="section-header">
-            <h2>Live Radio</h2>
-            <button class="btn-ghost-sm" id="home-see-radio">See all</button>
-          </div>
-          <div class="radio-grid"></div>
-        `;
-        const rGrid = sec.querySelector('.radio-grid');
-        state.radios.slice(0, 4).forEach((s, i) => rGrid.appendChild(createRadioCard(s, i)));
-        sec.querySelector('#home-see-radio').addEventListener('click', () => navigate('radio'));
-        vc.appendChild(sec);
-      }
+      // Live Radio slot (shows ONLY the currently playing live station)
+      const liveSlot = document.createElement('section');
+      liveSlot.id = 'home-live-radio-slot';
+      liveSlot.className = 'section home-live-wrap hidden';
+      vc.appendChild(liveSlot);
 
       // Recently Added Albums
       if (newest.length) {
@@ -940,6 +1065,47 @@
     }
   }
 
+  function renderRadioHistoryList() {
+    const wrap = $('radio-history-container');
+    if (!wrap) return;
+    if (!state.radioHistory.length) {
+      wrap.innerHTML = '';
+      return;
+    }
+    wrap.innerHTML = `
+      <section class="section history-section">
+        <div class="section-header">
+          <h2>Recently Heard on Radio</h2>
+          <button id="clear-radio-history-btn" class="btn-ghost-sm">Clear</button>
+        </div>
+        <div class="history-list"></div>
+      </section>
+    `;
+    wrap.querySelector('#clear-radio-history-btn').addEventListener('click', clearRadioHistory);
+    const list = wrap.querySelector('.history-list');
+    state.radioHistory.forEach((entry) => {
+      const row = document.createElement('div');
+      row.className = 'history-row';
+      const copyText = entry.artist ? `${entry.artist} - ${entry.title}` : entry.title;
+      row.innerHTML = `
+        <div class="history-meta">
+          <div class="history-title">${escapeHtml(entry.title)}</div>
+          <div class="history-sub">${escapeHtml(entry.artist || 'Unknown Artist')} • ${escapeHtml(entry.station)} • ${formatRelativeTime(entry.ts)}</div>
+        </div>
+        <button class="copy-btn" title="Copy Artist - Title for Soulseek">Copy</button>
+      `;
+      row.querySelector('.copy-btn').addEventListener('click', async () => {
+        try {
+          await navigator.clipboard.writeText(copyText);
+          showToast(`Copied "${copyText}"`);
+        } catch {
+          showToast(copyText);
+        }
+      });
+      list.appendChild(row);
+    });
+  }
+
   async function renderRadio() {
     $('topbar-title').textContent = 'Live Radio';
     const vc = $('view-container');
@@ -951,11 +1117,14 @@
         <button id="open-add-radio" class="btn-primary" style="padding:9px 16px;font-size:13px">+ Add Station</button>
       </div>
       <div id="radio-list-container"></div>
+      <div id="radio-history-container"></div>
     `;
 
     $('open-add-radio').addEventListener('click', () => {
       $('radio-form-error').classList.add('hidden');
+      setRadioModalTab('search');
       $('radio-modal').classList.remove('hidden');
+      setTimeout(() => $('radio-dir-input')?.focus(), 50);
     });
 
     const container = $('radio-list-container');
@@ -963,20 +1132,104 @@
       container.innerHTML = `
         <div class="empty-state">
           <h3>No radio stations yet</h3>
-          <p>Tap <strong>+ Add Station</strong> to add local FM/NPR streams (MP3, AAC, or HLS .m3u8).</p>
+          <p>Tap <strong>+ Add Station</strong> to search the Radio Browser directory or paste a stream URL.</p>
         </div>
       `;
-      return;
+    } else {
+      const sorted = state.radios.slice().sort((a, b) => {
+        const aPin = state.pinnedRadioIds.indexOf(String(a.id));
+        const bPin = state.pinnedRadioIds.indexOf(String(b.id));
+        if (aPin !== -1 && bPin === -1) return -1;
+        if (aPin === -1 && bPin !== -1) return 1;
+        if (aPin !== -1 && bPin !== -1) return aPin - bPin;
+        return a.name.localeCompare(b.name);
+      });
+      const grid = document.createElement('div');
+      grid.className = 'radio-grid';
+      sorted.forEach((s, i) => grid.appendChild(createRadioCard(s, i)));
+      container.appendChild(grid);
     }
 
-    const grid = document.createElement('div');
-    grid.className = 'radio-grid';
-    state.radios.forEach((s, i) => grid.appendChild(createRadioCard(s, i)));
-    container.appendChild(grid);
+    renderRadioHistoryList();
     syncActiveRadioCards();
   }
 
-  // Add Radio Modal handlers
+  // Add Radio Modal handlers (Directory Search + Manual URL)
+  function setRadioModalTab(tab) {
+    const isSearch = tab === 'search';
+    $('radio-tab-search').classList.toggle('active', isSearch);
+    $('radio-tab-manual').classList.toggle('active', !isSearch);
+    $('radio-search-pane').classList.toggle('hidden', !isSearch);
+    $('radio-form').classList.toggle('hidden', isSearch);
+  }
+
+  $('radio-tab-search').addEventListener('click', () => setRadioModalTab('search'));
+  $('radio-tab-manual').addEventListener('click', () => setRadioModalTab('manual'));
+
+  async function runRadioDirectorySearch() {
+    const q = $('radio-dir-input').value.trim();
+    const out = $('radio-dir-results');
+    if (!q) {
+      out.innerHTML = '<div class="radio-dir-empty">Type a station name, genre, or city to search.</div>';
+      return;
+    }
+    out.innerHTML = '<div class="radio-dir-empty">Searching Radio Browser...</div>';
+    try {
+      const res = await fetch(`/api/radio-search?q=${encodeURIComponent(q)}`);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      const stations = data.stations || [];
+      if (!stations.length) {
+        out.innerHTML = '<div class="radio-dir-empty">No matching stations found. Try another keyword or use Manual URL.</div>';
+        return;
+      }
+      out.innerHTML = '';
+      stations.forEach((st) => {
+        const item = document.createElement('div');
+        item.className = 'radio-dir-item';
+        const metaParts = [st.country, st.tags, st.codec && st.bitrate ? `${st.codec} ${st.bitrate}k` : st.codec].filter(Boolean);
+        item.innerHTML = `
+          <div class="radio-dir-info">
+            <div class="radio-dir-name">${escapeHtml(st.name)}</div>
+            <div class="radio-dir-meta">${escapeHtml(metaParts.join(' • ') || st.streamUrl)}</div>
+          </div>
+          <button type="button" class="radio-dir-add">+ Add</button>
+        `;
+        const addBtn = item.querySelector('.radio-dir-add');
+        addBtn.addEventListener('click', async () => {
+          addBtn.disabled = true;
+          addBtn.textContent = 'Adding...';
+          try {
+            await api('createInternetRadioStation', {
+              name: st.name,
+              streamUrl: st.streamUrl,
+              homepageUrl: st.homepageUrl || ''
+            });
+            addBtn.textContent = 'Added ✓';
+            showToast(`Added ${st.name}`);
+            await loadRadios();
+            if (state.view === 'radio') renderRadio();
+          } catch (err) {
+            addBtn.disabled = false;
+            addBtn.textContent = '+ Add';
+            showToast(`Add failed: ${err.message}`);
+          }
+        });
+        out.appendChild(item);
+      });
+    } catch (err) {
+      out.innerHTML = `<div class="radio-dir-empty">Directory search failed: ${escapeHtml(err.message)}</div>`;
+    }
+  }
+
+  $('radio-dir-btn').addEventListener('click', runRadioDirectorySearch);
+  $('radio-dir-input').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      runRadioDirectorySearch();
+    }
+  });
+
   $('radio-modal-close').addEventListener('click', () => $('radio-modal').classList.add('hidden'));
   $('radio-modal').addEventListener('click', (e) => {
     if (e.target.id === 'radio-modal') $('radio-modal').classList.add('hidden');
@@ -1000,6 +1253,167 @@
       errEl.classList.remove('hidden');
     }
   });
+
+  async function renderSettings() {
+    $('topbar-title').textContent = 'Settings';
+    const vc = $('view-container');
+    const s = state.settings;
+    const serverLabel = state.auth?.serverUrl || 'Docker Default (NAVIDROME_URL)';
+
+    vc.innerHTML = `
+      <div class="settings-grid">
+        <div class="settings-card">
+          <h3>Server &amp; Connection</h3>
+          <div class="settings-row">
+            <div>
+              <div class="settings-label">Navidrome Server</div>
+              <div class="settings-desc">${escapeHtml(serverLabel)}</div>
+            </div>
+            <span id="settings-conn-pill" class="status-pill">Checking...</span>
+          </div>
+          <div class="settings-row">
+            <div>
+              <div class="settings-label">Signed-in User</div>
+              <div class="settings-desc">${escapeHtml(state.auth?.username || 'Unknown')}</div>
+            </div>
+          </div>
+          <div class="settings-actions">
+            <button id="settings-scan-btn" class="btn-primary" style="padding:9px 16px;font-size:13px">Scan Library Now</button>
+            <button id="settings-signout-btn" class="btn-secondary" style="padding:9px 16px;font-size:13px">Sign Out</button>
+          </div>
+        </div>
+
+        <div class="settings-card">
+          <h3>Audio &amp; Streaming</h3>
+          <div class="settings-row">
+            <div>
+              <div class="settings-label">Streaming Quality</div>
+              <div class="settings-desc">Lower bitrates save bandwidth on cellular or travel Wi-Fi</div>
+            </div>
+            <select id="setting-bitrate" class="settings-select">
+              <option value="0"${String(s.maxBitRate) === '0' ? ' selected' : ''}>Original (Lossless)</option>
+              <option value="320"${String(s.maxBitRate) === '320' ? ' selected' : ''}>320 kbps MP3</option>
+              <option value="192"${String(s.maxBitRate) === '192' ? ' selected' : ''}>192 kbps MP3</option>
+              <option value="128"${String(s.maxBitRate) === '128' ? ' selected' : ''}>128 kbps MP3</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="settings-card">
+          <h3>Live Sync &amp; Radio</h3>
+          <div class="settings-row">
+            <div>
+              <div class="settings-label">Auto Library Sync</div>
+              <div class="settings-desc">Automatically detect new Soulseek / Navidrome downloads</div>
+            </div>
+            <select id="setting-sync" class="settings-select">
+              <option value="10"${Number(s.syncIntervalSec) === 10 ? ' selected' : ''}>Every 10s</option>
+              <option value="30"${Number(s.syncIntervalSec) === 30 ? ' selected' : ''}>Every 30s</option>
+              <option value="0"${Number(s.syncIntervalSec) === 0 ? ' selected' : ''}>Off</option>
+            </select>
+          </div>
+          <div class="settings-row">
+            <div>
+              <div class="settings-label">Live Radio Track Metadata</div>
+              <div class="settings-desc">Check live stations for current song &amp; artist</div>
+            </div>
+            <select id="setting-radiometa" class="settings-select">
+              <option value="12"${Number(s.radioMetaIntervalSec) === 12 ? ' selected' : ''}>Every 12s</option>
+              <option value="30"${Number(s.radioMetaIntervalSec) === 30 ? ' selected' : ''}>Every 30s</option>
+              <option value="0"${Number(s.radioMetaIntervalSec) === 0 ? ' selected' : ''}>Off</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="settings-card">
+          <h3>Interface &amp; Data</h3>
+          <div class="settings-row">
+            <div>
+              <div class="settings-label">Show Quick Picks on Home</div>
+              <div class="settings-desc">Recent album tiles below the greeting</div>
+            </div>
+            <select id="setting-quickpicks" class="settings-select">
+              <option value="true"${s.showQuickPicks ? ' selected' : ''}>Shown</option>
+              <option value="false"${!s.showQuickPicks ? ' selected' : ''}>Hidden</option>
+            </select>
+          </div>
+          <div class="settings-row">
+            <div>
+              <div class="settings-label">Heard on Radio History</div>
+              <div class="settings-desc">${state.radioHistory.length} tracks saved locally</div>
+            </div>
+            <button id="settings-clear-hist" class="btn-ghost-sm">Clear</button>
+          </div>
+          <div class="settings-row">
+            <div>
+              <div class="settings-label">Navify</div>
+              <div class="settings-desc">Open-source PWA for Navidrome</div>
+            </div>
+            <a href="https://github.com/brknolan4/navify" target="_blank" rel="noopener" class="btn-ghost-sm">GitHub ↗</a>
+          </div>
+        </div>
+      </div>
+    `;
+
+    // Live ping check
+    api('ping')
+      .then((res) => {
+        const pill = $('settings-conn-pill');
+        if (pill) {
+          const ver = res.serverVersion ? ` • v${res.serverVersion}` : '';
+          pill.textContent = `Connected${ver}`;
+          pill.classList.remove('error');
+        }
+      })
+      .catch(() => {
+        const pill = $('settings-conn-pill');
+        if (pill) {
+          pill.textContent = 'Offline';
+          pill.classList.add('error');
+        }
+      });
+
+    $('settings-scan-btn').addEventListener('click', async () => {
+      try {
+        await api('startScan');
+        showToast('Navidrome library scan started');
+        setTimeout(checkLibraryUpdates, 3000);
+      } catch (err) {
+        showToast(`Scan failed: ${err.message}`);
+      }
+    });
+
+    $('settings-signout-btn').addEventListener('click', signOut);
+
+    $('setting-bitrate').addEventListener('change', (e) => {
+      saveSettings({ maxBitRate: e.target.value });
+      showToast('Streaming quality updated (applies to next track)');
+    });
+
+    $('setting-sync').addEventListener('change', (e) => {
+      saveSettings({ syncIntervalSec: Number(e.target.value) });
+      startLibrarySync();
+      showToast('Auto library sync updated');
+    });
+
+    $('setting-radiometa').addEventListener('change', (e) => {
+      saveSettings({ radioMetaIntervalSec: Number(e.target.value) });
+      if (state.currentItem?.type === 'radio') {
+        startRadioMetadataPolling(state.currentItem);
+      }
+      showToast('Radio metadata polling updated');
+    });
+
+    $('setting-quickpicks').addEventListener('change', (e) => {
+      saveSettings({ showQuickPicks: e.target.value === 'true' });
+      showToast('Home layout updated');
+    });
+
+    $('settings-clear-hist').addEventListener('click', () => {
+      clearRadioHistory();
+      renderSettings();
+    });
+  }
 
   function renderSearch() {
     $('topbar-title').textContent = 'Search';

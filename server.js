@@ -243,6 +243,108 @@ function fetchRadioMetadata(targetUrl, redirectsLeft = 5) {
   });
 }
 
+function fetchJson(targetUrl, timeoutMs = 6000) {
+  return new Promise((resolve, reject) => {
+    const parsed = new URL(targetUrl);
+    const client = parsed.protocol === 'https:' ? https : http;
+    const req = client.request(
+      parsed,
+      {
+        method: 'GET',
+        headers: {
+          'User-Agent': 'Navify/1.0 (+https://github.com/brknolan4/navify)',
+          Accept: 'application/json'
+        }
+      },
+      (res) => {
+        if (res.statusCode < 200 || res.statusCode >= 300) {
+          res.resume();
+          return reject(new Error(`HTTP ${res.statusCode}`));
+        }
+        let body = '';
+        res.on('data', (chunk) => {
+          body += chunk.toString('utf8');
+        });
+        res.on('end', () => {
+          try {
+            resolve(JSON.parse(body));
+          } catch (err) {
+            reject(err);
+          }
+        });
+      }
+    );
+    req.setTimeout(timeoutMs, () => {
+      req.destroy();
+      reject(new Error('Request timed out'));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+async function searchRadioBrowser(query) {
+  const q = String(query || '').trim();
+  if (!q) return [];
+  const hosts = [
+    'https://de1.api.radio-browser.info',
+    'https://fi1.api.radio-browser.info',
+    'https://nl1.api.radio-browser.info'
+  ];
+  const params = new URLSearchParams({
+    name: q,
+    limit: '25',
+    hidebroken: 'true',
+    order: 'clickcount',
+    reverse: 'true'
+  });
+
+  // Also allow searching by tag or country if name returns few results
+  let lastErr = null;
+  for (const host of hosts) {
+    try {
+      const byName = await fetchJson(`${host}/json/stations/search?${params.toString()}`);
+      let combined = Array.isArray(byName) ? byName : [];
+      if (combined.length < 8) {
+        const tagParams = new URLSearchParams({
+          tag: q.toLowerCase(),
+          limit: '15',
+          hidebroken: 'true',
+          order: 'clickcount',
+          reverse: 'true'
+        });
+        const byTag = await fetchJson(`${host}/json/stations/search?${tagParams.toString()}`).catch(() => []);
+        if (Array.isArray(byTag)) {
+          const seen = new Set(combined.map((s) => s.stationuuid));
+          for (const st of byTag) {
+            if (!seen.has(st.stationuuid)) {
+              seen.add(st.stationuuid);
+              combined.push(st);
+            }
+          }
+        }
+      }
+      return combined
+        .filter((s) => s && (s.url_resolved || s.url))
+        .slice(0, 25)
+        .map((s) => ({
+          id: s.stationuuid,
+          name: (s.name || '').trim(),
+          streamUrl: (s.url_resolved || s.url || '').trim(),
+          homepageUrl: (s.homepage || '').trim(),
+          country: s.country || s.countrycode || '',
+          tags: (s.tags || '').split(',').filter(Boolean).slice(0, 3).join(', '),
+          codec: s.codec || '',
+          bitrate: s.bitrate || 0,
+          favicon: s.favicon || ''
+        }));
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr || new Error('Radio directory unavailable');
+}
+
 function serveStatic(reqPath, res) {
   const safePath = path.normalize(reqPath === '/' ? '/index.html' : reqPath).replace(/^(\.\.[/\\])+/, '');
   let filePath = path.join(PUBLIC_DIR, safePath);
@@ -317,6 +419,17 @@ const server = http.createServer(async (req, res) => {
     if (!streamUrl) return sendJson(res, 400, { error: 'Missing url parameter' });
     const meta = await fetchRadioMetadata(streamUrl);
     return sendJson(res, 200, meta);
+  }
+
+  // Search Radio Browser directory
+  if (pathname === '/api/radio-search' && req.method === 'GET') {
+    const q = urlObj.searchParams.get('q') || '';
+    try {
+      const stations = await searchRadioBrowser(q);
+      return sendJson(res, 200, { stations });
+    } catch (err) {
+      return sendJson(res, 502, { error: 'Could not reach Radio Browser directory', detail: err.message });
+    }
   }
 
   // Static PWA assets

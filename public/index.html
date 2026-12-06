@@ -74,6 +74,10 @@
           <svg viewBox="0 0 24 24"><path d="M4 6H2v14c0 1.1.9 2 2 2h14v-2H4V6zm16-4H8c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2zm-3 9h-2.5v4.5a2.5 2.5 0 11-2-2.45V7h4.5v4z"/></svg>
           <span>Your Library</span>
         </button>
+        <button class="nav-item" data-view="settings">
+          <svg viewBox="0 0 24 24"><path d="M19.14 12.94c.04-.31.06-.63.06-.94s-.02-.63-.06-.94l2.03-1.58a.49.49 0 00.12-.61l-1.92-3.32a.49.49 0 00-.59-.22l-2.39.96a7.04 7.04 0 00-1.62-.94l-.36-2.54a.484.484 0 00-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96a.49.49 0 00-.59.22L2.74 8.87a.49.49 0 00.12.61l2.03 1.58c-.04.31-.06.63-.06.94s.02.63.06.94l-2.03 1.58a.49.49 0 00-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32a.49.49 0 00-.12-.61l-2.01-1.58zM12 15.6A3.6 3.6 0 1112 8.4a3.6 3.6 0 010 7.2z"/></svg>
+          <span>Settings</span>
+        </button>
       </nav>
       <div class="sidebar-divider"></div>
       <div class="sidebar-section-title">Playlists</div>
@@ -93,6 +97,9 @@
           <div id="topbar-title" class="topbar-title"></div>
         </div>
         <div class="topbar-right">
+          <button id="mobile-settings-btn" class="icon-btn mobile-only" title="Settings" aria-label="Settings">
+            <svg viewBox="0 0 24 24"><path d="M19.14 12.94c.04-.31.06-.63.06-.94s-.02-.63-.06-.94l2.03-1.58a.49.49 0 00.12-.61l-1.92-3.32a.49.49 0 00-.59-.22l-2.39.96a7.04 7.04 0 00-1.62-.94l-.36-2.54a.484.484 0 00-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96a.49.49 0 00-.59.22L2.74 8.87a.49.49 0 00.12.61l2.03 1.58c-.04.31-.06.63-.06.94s.02.63.06.94l-2.03 1.58a.49.49 0 00-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32a.49.49 0 00-.12-.61l-2.01-1.58zM12 15.6A3.6 3.6 0 1112 8.4a3.6 3.6 0 010 7.2z"/></svg>
+          </button>
           <button id="mobile-logout-btn" class="icon-btn mobile-only" title="Sign Out" aria-label="Sign Out">
             <svg viewBox="0 0 24 24"><path d="M17 7l-1.41 1.41L18.17 11H8v2h10.17l-2.58 2.58L17 17l5-5zM4 5h8V3H4c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h8v-2H4V5z"/></svg>
           </button>
@@ -235,25 +242,40 @@
 
   <!-- Add Radio Station Modal -->
   <div id="radio-modal" class="modal-backdrop hidden">
-    <div class="modal-card">
+    <div class="modal-card modal-card-wide">
       <div class="modal-header">
         <h2>Add Radio Station</h2>
         <button id="radio-modal-close" class="icon-btn" aria-label="Close">
           <svg viewBox="0 0 24 24"><path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
         </button>
       </div>
-      <form id="radio-form" class="login-form">
+      <div class="modal-tabs">
+        <button type="button" id="radio-tab-search" class="modal-tab active">Search Directory</button>
+        <button type="button" id="radio-tab-manual" class="modal-tab">Manual URL</button>
+      </div>
+
+      <div id="radio-search-pane">
+        <div class="radio-dir-search-row">
+          <input type="search" id="radio-dir-input" placeholder="Search stations, genres, or cities (e.g. Classic Rock, Jazz, WBUR)..." />
+          <button type="button" id="radio-dir-btn" class="btn-primary" style="padding:10px 16px;white-space:nowrap">Search</button>
+        </div>
+        <div id="radio-dir-results" class="radio-dir-list">
+          <div class="radio-dir-empty">Search thousands of live stations via Radio Browser and add them in 1 tap.</div>
+        </div>
+      </div>
+
+      <form id="radio-form" class="login-form hidden">
         <div class="field">
           <label for="radio-name">Station Name</label>
           <input type="text" id="radio-name" placeholder="e.g., 100.7 WZLX" required />
         </div>
         <div class="field">
           <label for="radio-url">Stream URL (MP3, AAC, or HLS .m3u8)</label>
-          <input type="url" id="radio-url" placeholder="https://stream.revma.ihrhls.com/zc7730" required />
+          <input type="url" id="radio-url" placeholder="https://stream.example.com/live.mp3" required />
         </div>
         <div class="field">
           <label for="radio-home">Homepage URL (optional)</label>
-          <input type="url" id="radio-home" placeholder="https://wzlx.iheart.com" />
+          <input type="url" id="radio-home" placeholder="https://example.com" />
         </div>
         <div id="radio-form-error" class="form-error hidden"></div>
         <button type="submit" class="btn-primary">Save Station to Navidrome</button>
