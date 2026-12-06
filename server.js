@@ -13,6 +13,8 @@ const DEFAULT_SLSKD_URL = (process.env.SLSKD_URL || '').replace(/\/+$/, '');
 const SLSKD_USERNAME = process.env.SLSKD_USERNAME || '';
 const SLSKD_PASSWORD = process.env.SLSKD_PASSWORD || '';
 const SLSKD_API_KEY = process.env.SLSKD_API_KEY || '';
+const DEFAULT_ABS_URL = (process.env.ABS_URL || '').replace(/\/+$/, '');
+const DEFAULT_ABS_TOKEN = process.env.ABS_TOKEN || '';
 const artworkCache = new Map();
 const lyricsCache = new Map();
 const podcastFeedCache = new Map();
@@ -1096,6 +1098,88 @@ async function getPodcastFeed(feedUrl) {
   return data;
 }
 
+// --- Audiobookshelf & LibriVox Helpers ---
+function getAbsConfig(req, urlObj) {
+  const rawUrl = (req.headers['x-abs-url'] || urlObj.searchParams.get('absUrl') || DEFAULT_ABS_URL || '')
+    .toString()
+    .trim()
+    .replace(/\/+$/, '');
+  const token = (req.headers['x-abs-token'] || urlObj.searchParams.get('absToken') || DEFAULT_ABS_TOKEN || '')
+    .toString()
+    .trim();
+  return { absUrl: rawUrl, absToken: token };
+}
+
+function absRequestJson(method, fullUrl, token, payload = null, timeoutMs = 8000) {
+  return new Promise((resolve, reject) => {
+    const parsed = new URL(fullUrl);
+    const client = parsed.protocol === 'https:' ? https : http;
+    const body = payload ? JSON.stringify(payload) : null;
+    const headers = {
+      Accept: 'application/json',
+      Authorization: `Bearer ${token}`
+    };
+    if (body) {
+      headers['Content-Type'] = 'application/json';
+      headers['Content-Length'] = Buffer.byteLength(body);
+    }
+    const req = client.request(parsed, { method, headers }, (res) => {
+      let raw = '';
+      res.on('data', (c) => (raw += c.toString('utf8')));
+      res.on('end', () => {
+        if (res.statusCode < 200 || res.statusCode >= 300) {
+          return reject(new Error(`Audiobookshelf HTTP ${res.statusCode}`));
+        }
+        try {
+          resolve(raw ? JSON.parse(raw) : {});
+        } catch {
+          resolve({});
+        }
+      });
+    });
+    req.setTimeout(timeoutMs, () => {
+      req.destroy();
+      reject(new Error('Audiobookshelf request timed out'));
+    });
+    req.on('error', reject);
+    if (body) req.write(body);
+    req.end();
+  });
+}
+
+async function searchLibriVox(query) {
+  const q = String(query || '').trim();
+  if (!q) return [];
+  const fetchLv = async (paramName) => {
+    const p = new URLSearchParams({ [paramName]: `^${q}`, format: 'json', limit: '20' });
+    const data = await fetchJson(`https://librivox.org/api/feed/audiobooks/?${p.toString()}`, 7000).catch(() => null);
+    return Array.isArray(data?.books) ? data.books : [];
+  };
+  let books = await fetchLv('title');
+  if (books.length < 5) {
+    const byAuthor = await fetchLv('author');
+    const seen = new Set(books.map((b) => b.id));
+    for (const b of byAuthor) {
+      if (!seen.has(b.id)) {
+        seen.add(b.id);
+        books.push(b);
+      }
+    }
+  }
+  return books
+    .filter((b) => b && b.url_rss)
+    .slice(0, 20)
+    .map((b) => ({
+      id: `lv-${b.id}`,
+      title: String(b.title || 'Untitled Audiobook').trim(),
+      author: (b.authors || []).map((a) => `${a.first_name || ''} ${a.last_name || ''}`.trim()).filter(Boolean).join(', '),
+      totalTime: b.totaltime || '',
+      description: stripHtmlTags(b.description || '').slice(0, 600),
+      feedUrl: b.url_rss,
+      source: 'librivox'
+    }));
+}
+
 function serveStatic(reqPath, res) {
   const safePath = path.normalize(reqPath === '/' ? '/index.html' : reqPath).replace(/^(\.\.[/\\])+/, '');
   let filePath = path.join(PUBLIC_DIR, safePath);
@@ -1118,7 +1202,9 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, {
       hasDefaultServer: Boolean(DEFAULT_NAVIDROME_URL),
       defaultServerLabel: DEFAULT_NAVIDROME_URL ? 'Server Configured' : '',
-      defaultSlskdUrl: DEFAULT_SLSKD_URL || ''
+      defaultSlskdUrl: DEFAULT_SLSKD_URL || '',
+      defaultAbsUrl: DEFAULT_ABS_URL || '',
+      hasDefaultAbsToken: Boolean(DEFAULT_ABS_TOKEN)
     });
   }
 
@@ -1338,6 +1424,136 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true });
     } catch (err) {
       return sendJson(res, 400, { error: err.message });
+    }
+  }
+
+  // --- Audiobooks API (Audiobookshelf + LibriVox Free Classics) ---
+  if (pathname === '/api/audiobooks/librivox/search' && req.method === 'GET') {
+    const q = urlObj.searchParams.get('q') || '';
+    try {
+      const books = await searchLibriVox(q);
+      return sendJson(res, 200, { books });
+    } catch (err) {
+      return sendJson(res, 502, { error: 'LibriVox search failed', detail: err.message });
+    }
+  }
+
+  if (pathname === '/api/audiobooks/library' && req.method === 'GET') {
+    const { absUrl, absToken } = getAbsConfig(req, urlObj);
+    if (!absUrl || !absToken) {
+      return sendJson(res, 200, { configured: false, books: [] });
+    }
+    try {
+      const libsRes = await absRequestJson('GET', `${absUrl}/api/libraries`, absToken);
+      const bookLibs = (libsRes.libraries || []).filter((l) => l.mediaType === 'book');
+      const allBooks = [];
+      for (const lib of bookLibs) {
+        const itemsRes = await absRequestJson('GET', `${absUrl}/api/libraries/${encodeURIComponent(lib.id)}/items?limit=100`, absToken);
+        for (const it of itemsRes.results || []) {
+          const meta = it.media?.metadata || {};
+          allBooks.push({
+            id: it.id,
+            title: meta.title || 'Untitled Book',
+            author: meta.authorName || '',
+            narrator: meta.narratorName || '',
+            duration: Number(it.media?.duration || 0),
+            numChapters: Number(it.media?.numChapters || 0),
+            hasCover: Boolean(it.media?.coverPath)
+          });
+        }
+      }
+      // Attach user's progress map
+      const me = await absRequestJson('GET', `${absUrl}/api/me`, absToken).catch(() => ({}));
+      const progMap = {};
+      for (const mp of me.mediaProgress || []) {
+        progMap[mp.libraryItemId] = {
+          currentTime: Number(mp.currentTime || 0),
+          duration: Number(mp.duration || 0),
+          progress: Number(mp.progress || 0),
+          isFinished: Boolean(mp.isFinished)
+        };
+      }
+      return sendJson(res, 200, { configured: true, books: allBooks, progress: progMap });
+    } catch (err) {
+      return sendJson(res, 502, { configured: true, books: [], error: err.message });
+    }
+  }
+
+  if (pathname.startsWith('/api/audiobooks/item/') && req.method === 'GET') {
+    const itemId = decodeURIComponent(pathname.slice('/api/audiobooks/item/'.length));
+    const { absUrl, absToken } = getAbsConfig(req, urlObj);
+    if (!absUrl || !absToken) return sendJson(res, 400, { error: 'Audiobookshelf not configured' });
+    try {
+      const data = await absRequestJson('GET', `${absUrl}/api/items/${encodeURIComponent(itemId)}?expanded=1`, absToken);
+      const meta = data.media?.metadata || {};
+      const tracks = (data.media?.tracks || []).map((t) => ({
+        index: t.index,
+        title: t.title || `Track ${t.index}`,
+        duration: Number(t.duration || 0),
+        startOffset: Number(t.startOffset || 0),
+        contentUrl: t.contentUrl || ''
+      }));
+      const chapters = (data.media?.chapters || []).map((c) => ({
+        id: c.id,
+        title: c.title || `Chapter ${c.id + 1}`,
+        start: Number(c.start || 0),
+        end: Number(c.end || 0)
+      }));
+      const prog = await absRequestJson('GET', `${absUrl}/api/me/progress/${encodeURIComponent(itemId)}`, absToken).catch(() => null);
+      return sendJson(res, 200, {
+        id: data.id,
+        title: meta.title || 'Untitled Book',
+        author: meta.authorName || '',
+        narrator: meta.narratorName || '',
+        description: stripHtmlTags(meta.description || ''),
+        duration: Number(data.media?.duration || 0),
+        tracks,
+        chapters,
+        progress: prog
+          ? { currentTime: Number(prog.currentTime || 0), duration: Number(prog.duration || 0), isFinished: Boolean(prog.isFinished) }
+          : null
+      });
+    } catch (err) {
+      return sendJson(res, 502, { error: err.message });
+    }
+  }
+
+  if (pathname.startsWith('/api/audiobooks/cover/') && req.method === 'GET') {
+    const itemId = decodeURIComponent(pathname.slice('/api/audiobooks/cover/'.length));
+    const { absUrl, absToken } = getAbsConfig(req, urlObj);
+    if (!absUrl || !absToken) return sendJson(res, 400, { error: 'Audiobookshelf not configured' });
+    return proxyRequest(`${absUrl}/api/items/${encodeURIComponent(itemId)}/cover?token=${encodeURIComponent(absToken)}`, req, res, 5, false);
+  }
+
+  if (pathname === '/api/audiobooks/stream' && req.method === 'GET') {
+    const contentUrl = urlObj.searchParams.get('path') || '';
+    const { absUrl, absToken } = getAbsConfig(req, urlObj);
+    if (!absUrl || !absToken || !contentUrl) return sendJson(res, 400, { error: 'Missing stream parameters' });
+    const sep = contentUrl.includes('?') ? '&' : '?';
+    const target = `${absUrl}${contentUrl.startsWith('/') ? '' : '/'}${contentUrl}${sep}token=${encodeURIComponent(absToken)}`;
+    return proxyRequest(target, req, res, 5, false);
+  }
+
+  if (pathname.startsWith('/api/audiobooks/progress/') && req.method === 'POST') {
+    const itemId = decodeURIComponent(pathname.slice('/api/audiobooks/progress/'.length));
+    const { absUrl, absToken } = getAbsConfig(req, urlObj);
+    if (!absUrl || !absToken) return sendJson(res, 400, { error: 'Audiobookshelf not configured' });
+    try {
+      const body = await readJsonBody(req);
+      await absRequestJson(
+        'PATCH',
+        `${absUrl}/api/me/progress/${encodeURIComponent(itemId)}`,
+        absToken,
+        {
+          currentTime: Number(body.currentTime || 0),
+          duration: Number(body.duration || 0),
+          progress: body.duration > 0 ? Math.min(1, Number(body.currentTime || 0) / Number(body.duration)) : 0,
+          isFinished: Boolean(body.isFinished)
+        }
+      );
+      return sendJson(res, 200, { ok: true });
+    } catch (err) {
+      return sendJson(res, 502, { error: err.message });
     }
   }
 

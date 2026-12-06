@@ -115,7 +115,9 @@
     offlineCapMB: 500, // 0 = Unlimited
     offlineBitRate: '192', // '0' = Original, '192', '128'
     autoDeletePlayedPods: true,
-    uiScale: 1
+    uiScale: 1,
+    absUrl: '',
+    absToken: ''
   };
 
   function loadSettings() {
@@ -239,6 +241,8 @@
     auth: null, // { serverUrl, username, salt, token }
     hasDefaultServer: false,
     defaultSlskdUrl: '',
+    defaultAbsUrl: '',
+    hasDefaultAbsToken: false,
     pendingPlaylistSongIds: [],
     view: 'home',
     history: [],
@@ -375,6 +379,8 @@
       const cfg = await fetch('/api/config').then((r) => r.json());
       state.hasDefaultServer = Boolean(cfg.hasDefaultServer);
       state.defaultSlskdUrl = (cfg.defaultSlskdUrl || '').replace(/\/+$/, '');
+      state.defaultAbsUrl = (cfg.defaultAbsUrl || '').replace(/\/+$/, '');
+      state.hasDefaultAbsToken = Boolean(cfg.hasDefaultAbsToken);
       if (state.hasDefaultServer) {
         $('server-url').placeholder = 'Using Docker default (optional override)';
       }
@@ -597,7 +603,15 @@
     else if (view === 'stats') renderStats();
     else if (view === 'podcasts') renderPodcasts();
     else if (view === 'podcast') renderPodcastShow(params.id);
+    else if (view === 'audiobooks') renderAudiobooks();
+    else if (view === 'audiobook') renderAudiobookDetail(params.id);
+    else if (view === 'librivox') renderLibriVoxBook(params);
   }
+
+  $('mobile-books-btn').addEventListener('click', () => {
+    state.history = [];
+    navigate('audiobooks', null, false);
+  });
 
   $('mobile-stats-btn').addEventListener('click', () => {
     state.history = [];
@@ -1257,7 +1271,11 @@
     highlightSyncedLyric(cur);
     if (state.currentItem?.type === 'podcast' && Date.now() - state.lastPodSyncAt > 10000) {
       const done = dur > 0 && cur / dur >= 0.95;
-      syncCurrentPodcastProgress(done);
+      if (state.currentItem.absItemId) {
+        syncAbsBookProgress(state.currentItem, cur, dur, done);
+      } else {
+        syncCurrentPodcastProgress(done);
+      }
     }
   });
 
@@ -2507,6 +2525,17 @@
           </div>
           <div class="settings-row" style="flex-direction:column;align-items:stretch;gap:8px">
             <div>
+              <div class="settings-label">Audiobookshelf URL &amp; API Token</div>
+              <div class="settings-desc">Connect your Pi's Audiobookshelf (find token in ABS → Settings → Users → your user)</div>
+            </div>
+            <input type="url" id="setting-abs-url" class="radio-filter-input" placeholder="${escapeHtml(state.defaultAbsUrl || 'http://192.168.1.50:13378')}" value="${escapeHtml(s.absUrl || '')}" />
+            <div class="radio-dir-search-row" style="margin-bottom:0">
+              <input type="password" id="setting-abs-token" class="radio-filter-input" style="flex:1" placeholder="${state.hasDefaultAbsToken ? 'Configured in Docker (optional override)' : 'Paste Audiobookshelf API Token'}" value="${escapeHtml(s.absToken || '')}" />
+              <button type="button" id="setting-abs-save" class="btn-secondary" style="padding:7px 12px;font-size:12px">Save</button>
+            </div>
+          </div>
+          <div class="settings-row" style="flex-direction:column;align-items:stretch;gap:8px">
+            <div>
               <div class="settings-label">Soulseek (slskd) URL</div>
               <div class="settings-desc">Enables 1-click "Soulseek ↗" lookup from live radio tracks</div>
             </div>
@@ -2718,6 +2747,13 @@
         startRadioMetadataPolling(state.currentItem);
       }
       showToast('Radio metadata polling updated');
+    });
+
+    $('setting-abs-save').addEventListener('click', () => {
+      const u = $('setting-abs-url').value.trim().replace(/\/+$/, '');
+      const t = $('setting-abs-token').value.trim();
+      saveSettings({ absUrl: u, absToken: t });
+      showToast('Audiobookshelf settings saved');
     });
 
     $('setting-slskd-save').addEventListener('click', () => {
@@ -3964,6 +4000,313 @@
   $('driving-play').addEventListener('click', togglePlayPause);
   $('driving-prev').addEventListener('click', playPrev);
   $('driving-next').addEventListener('click', playNext);
+
+  // --- Audiobooks Hub (Audiobookshelf + LibriVox Free Classics + Soulseek Search) ---
+  function getAbsHeaders() {
+    const h = {};
+    if (state.settings?.absUrl) h['X-Abs-Url'] = state.settings.absUrl;
+    if (state.settings?.absToken) h['X-Abs-Token'] = state.settings.absToken;
+    return h;
+  }
+
+  function absCoverUrl(itemId) {
+    const p = new URLSearchParams();
+    if (state.settings?.absUrl) p.set('absUrl', state.settings.absUrl);
+    if (state.settings?.absToken) p.set('absToken', state.settings.absToken);
+    const qs = p.toString();
+    return `/api/audiobooks/cover/${encodeURIComponent(itemId)}${qs ? '?' + qs : ''}`;
+  }
+
+  function absStreamUrl(contentUrl) {
+    const p = new URLSearchParams({ path: contentUrl });
+    if (state.settings?.absUrl) p.set('absUrl', state.settings.absUrl);
+    if (state.settings?.absToken) p.set('absToken', state.settings.absToken);
+    return `/api/audiobooks/stream?${p.toString()}`;
+  }
+
+  async function syncAbsBookProgress(item, curSec, durSec, isFinished = false) {
+    if (!item?.absItemId) return;
+    state.lastPodSyncAt = Date.now();
+    const absTime = (item.trackOffset || 0) + curSec;
+    try {
+      await fetch(`/api/audiobooks/progress/${encodeURIComponent(item.absItemId)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...getAbsHeaders() },
+        body: JSON.stringify({
+          currentTime: absTime,
+          duration: item.bookDuration || durSec,
+          isFinished
+        })
+      });
+    } catch {
+      // ignore offline errors
+    }
+  }
+
+  function playAbsTrack(book, track, seekSec = 0) {
+    stopRadioMetadataPolling();
+    state.radioNowPlaying = null;
+    destroyHls();
+
+    state.currentItem = {
+      type: 'podcast', // reuses speed pill, -15s/+30s skip, Driving Mode & Show Notes!
+      absItemId: book.id,
+      guid: `abs-${book.id}-${track.index}`,
+      title: `${book.title} — ${track.title}`,
+      showTitle: book.author || 'Audiobook',
+      duration: track.duration || book.duration || 0,
+      bookDuration: book.duration || 0,
+      trackOffset: track.startOffset || 0,
+      description: book.description || '',
+      artworkUrl: absCoverUrl(book.id)
+    };
+
+    audio.src = absStreamUrl(track.contentUrl);
+    audio.playbackRate = Number(state.podcastSpeed || 1);
+    const onLoaded = () => {
+      audio.removeEventListener('loadedmetadata', onLoaded);
+      if (seekSec > 2 && (!audio.duration || seekSec < audio.duration - 5)) {
+        audio.currentTime = seekSec;
+      }
+      audio.playbackRate = Number(state.podcastSpeed || 1);
+    };
+    audio.addEventListener('loadedmetadata', onLoaded);
+    audio.play().catch((err) => showToast(`Audiobook playback error: ${err.message}`));
+    updatePlayerUI();
+    updateMediaSession();
+  }
+
+  async function renderAudiobooks() {
+    $('topbar-title').textContent = 'Audiobooks';
+    const vc = $('view-container');
+    vc.innerHTML = `
+      <div class="section-header">
+        <h2>Your Audiobooks</h2>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button id="ab-slsk-btn" class="btn-secondary" style="padding:8px 13px;font-size:12px">Find on Soulseek</button>
+          <button id="ab-settings-btn" class="btn-ghost-sm">Connect ABS</button>
+        </div>
+      </div>
+      <div id="ab-library-wrap"><p style="color:var(--text-secondary)">Loading Audiobookshelf library...</p></div>
+
+      <section class="section" style="margin-top:28px">
+        <div class="section-header"><h2>Free Public-Domain Classics (LibriVox)</h2></div>
+        <div class="radio-dir-search-row">
+          <input type="search" id="lv-search-input" placeholder="Search free classics by title or author (e.g. Sherlock Holmes, Verne, Twain)..." />
+          <button type="button" id="lv-search-btn" class="btn-primary" style="padding:10px 16px;white-space:nowrap">Search</button>
+        </div>
+        <div id="lv-results" class="radio-dir-list">
+          <div class="radio-dir-empty">Search 20,000+ free LibriVox audiobooks and stream chapters immediately.</div>
+        </div>
+      </section>
+    `;
+
+    $('ab-settings-btn').addEventListener('click', () => navigate('settings'));
+    $('ab-slsk-btn').addEventListener('click', () => {
+      const q = prompt('Search Audiobooks on Soulseek (Author + Book Title):');
+      if (q && q.trim()) runSlskModalSearch(`${q.trim()} m4b`);
+    });
+
+    const runLvSearch = async () => {
+      const q = $('lv-search-input').value.trim();
+      const out = $('lv-results');
+      if (!q) return;
+      out.innerHTML = '<div class="radio-dir-empty">Searching LibriVox...</div>';
+      try {
+        const data = await fetch(`/api/audiobooks/librivox/search?q=${encodeURIComponent(q)}`).then((r) => r.json());
+        const books = data.books || [];
+        if (!books.length) {
+          out.innerHTML = '<div class="radio-dir-empty">No matching classics found on LibriVox.</div>';
+          return;
+        }
+        out.innerHTML = '';
+        books.forEach((b) => {
+          const row = document.createElement('div');
+          row.className = 'radio-dir-item';
+          row.innerHTML = `
+            <div class="radio-dir-info">
+              <div class="radio-dir-name">${escapeHtml(b.title)}</div>
+              <div class="radio-dir-meta">${escapeHtml([b.author, b.totalTime].filter(Boolean).join(' • '))}</div>
+            </div>
+            <button type="button" class="radio-dir-add">Listen</button>
+          `;
+          row.querySelector('.radio-dir-add').addEventListener('click', () => navigate('librivox', b));
+          out.appendChild(row);
+        });
+      } catch (err) {
+        out.innerHTML = `<div class="radio-dir-empty">Search failed: ${escapeHtml(err.message)}</div>`;
+      }
+    };
+
+    $('lv-search-btn').addEventListener('click', runLvSearch);
+    $('lv-search-input').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        runLvSearch();
+      }
+    });
+
+    // Load Audiobookshelf library
+    const libWrap = $('ab-library-wrap');
+    try {
+      const data = await fetch('/api/audiobooks/library', { headers: getAbsHeaders() }).then((r) => r.json());
+      if (!data.configured) {
+        libWrap.innerHTML = `
+          <div class="empty-state">
+            <h3>Connect Audiobookshelf</h3>
+            <p>Add your Audiobookshelf URL &amp; API Token in <strong>Settings</strong> to browse and sync your personal audiobooks here—or search free classics below!</p>
+          </div>
+        `;
+        return;
+      }
+      if (data.error) throw new Error(data.error);
+      const books = data.books || [];
+      const progMap = data.progress || {};
+      if (!books.length) {
+        libWrap.innerHTML = '<div class="empty-state"><h3>No audiobooks in Audiobookshelf yet</h3></div>';
+        return;
+      }
+      libWrap.innerHTML = '<div class="card-grid"></div>';
+      const grid = libWrap.querySelector('.card-grid');
+      books.forEach((b) => {
+        const p = progMap[b.id];
+        const pct = p ? Math.round((p.progress || 0) * 100) : 0;
+        const card = document.createElement('div');
+        card.className = 'media-card';
+        card.innerHTML = `
+          <div class="media-card-art-wrap">
+            <img class="media-card-art" src="${b.hasCover ? absCoverUrl(b.id) : '/icon.svg'}" loading="lazy" alt="" />
+          </div>
+          <div class="media-card-title">${escapeHtml(b.title)}</div>
+          <div class="media-card-sub">${escapeHtml(b.author || 'Audiobook')}${pct > 0 ? ` • ${pct}%` : ''}</div>
+        `;
+        card.addEventListener('click', () => navigate('audiobook', { id: b.id }));
+        grid.appendChild(card);
+      });
+    } catch (err) {
+      libWrap.innerHTML = `<div class="empty-state"><h3>Couldn't reach Audiobookshelf</h3><p>${escapeHtml(err.message)} — check URL &amp; API Token in Settings.</p></div>`;
+    }
+  }
+
+  async function renderAudiobookDetail(bookId) {
+    const vc = $('view-container');
+    vc.innerHTML = '<p style="color:var(--text-secondary)">Loading audiobook...</p>';
+    try {
+      const book = await fetch(`/api/audiobooks/item/${encodeURIComponent(bookId)}`, { headers: getAbsHeaders() }).then((r) => r.json());
+      if (book.error) throw new Error(book.error);
+      $('topbar-title').textContent = book.title;
+      const tracks = book.tracks || [];
+      const chapters = book.chapters || [];
+      const curTime = book.progress?.currentTime || 0;
+
+      const jumpToTime = (sec) => {
+        if (!tracks.length) return showToast('No audio tracks in this book');
+        const tr = tracks.find((t) => sec >= t.startOffset && sec < t.startOffset + t.duration) || tracks[0];
+        playAbsTrack(book, tr, Math.max(0, sec - tr.startOffset));
+      };
+
+      vc.innerHTML = `
+        <div class="detail-hero">
+          <img class="detail-art" src="${absCoverUrl(book.id)}" alt="" />
+          <div class="detail-meta">
+            <div class="detail-type">Audiobook</div>
+            <h1 class="detail-title">${escapeHtml(book.title)}</h1>
+            <div class="detail-sub">${escapeHtml([book.author, book.narrator ? `Narrated by ${book.narrator}` : '', formatTime(book.duration)].filter(Boolean).join(' • '))}</div>
+            <div class="detail-actions">
+              <button id="ab-resume-btn" class="btn-primary">${curTime > 10 ? `Resume (${formatTime(curTime)})` : 'Play Book'}</button>
+            </div>
+          </div>
+        </div>
+        <div class="section-header"><h2>${chapters.length ? 'Chapters' : 'Audio Files'}</h2></div>
+        <div class="episode-list" id="ab-chapters-list"></div>
+      `;
+
+      $('ab-resume-btn').addEventListener('click', () => jumpToTime(curTime));
+
+      const list = $('ab-chapters-list');
+      if (chapters.length) {
+        chapters.forEach((ch, idx) => {
+          const row = document.createElement('div');
+          row.className = 'episode-row';
+          row.innerHTML = `
+            <div class="episode-info">
+              <div class="episode-title">${escapeHtml(ch.title || `Chapter ${idx + 1}`)}</div>
+              <div class="episode-meta"><span>Starts at ${formatTime(ch.start)}</span><span>${formatTime(Math.max(0, ch.end - ch.start))}</span></div>
+            </div>
+            <button type="button" class="btn-primary" style="padding:7px 14px;font-size:12px">Play</button>
+          `;
+          row.querySelector('button').addEventListener('click', () => jumpToTime(ch.start));
+          list.appendChild(row);
+        });
+      } else {
+        tracks.forEach((tr) => {
+          const row = document.createElement('div');
+          row.className = 'episode-row';
+          row.innerHTML = `
+            <div class="episode-info">
+              <div class="episode-title">${escapeHtml(tr.title)}</div>
+              <div class="episode-meta"><span>${formatTime(tr.duration)}</span></div>
+            </div>
+            <button type="button" class="btn-primary" style="padding:7px 14px;font-size:12px">Play</button>
+          `;
+          row.querySelector('button').addEventListener('click', () => playAbsTrack(book, tr, 0));
+          list.appendChild(row);
+        });
+      }
+    } catch (err) {
+      vc.innerHTML = `<div class="empty-state"><h3>Couldn't load audiobook</h3><p>${escapeHtml(err.message)}</p></div>`;
+    }
+  }
+
+  async function renderLibriVoxBook(book) {
+    const vc = $('view-container');
+    $('topbar-title').textContent = book.title || 'LibriVox Audiobook';
+    vc.innerHTML = '<p style="color:var(--text-secondary)">Loading LibriVox chapters...</p>';
+    try {
+      const feed = await fetch(`/api/podcasts/feed?url=${encodeURIComponent(book.feedUrl)}`).then((r) => r.json());
+      if (feed.error) throw new Error(feed.detail || feed.error);
+      const chapters = feed.episodes || [];
+      const showObj = { id: book.id, title: book.title, feedUrl: book.feedUrl, artworkUrl: feed.artworkUrl || '/icon.svg' };
+
+      vc.innerHTML = `
+        <div class="detail-hero">
+          <img class="detail-art" src="${escapeHtml(showObj.artworkUrl)}" alt="" />
+          <div class="detail-meta">
+            <div class="detail-type">Free Audiobook • LibriVox</div>
+            <h1 class="detail-title">${escapeHtml(book.title)}</h1>
+            <div class="detail-sub">${escapeHtml([book.author, book.totalTime, `${chapters.length} chapters`].filter(Boolean).join(' • '))}</div>
+            <div class="detail-actions">
+              ${chapters.length ? '<button id="lv-play-first" class="btn-primary">Play Chapter 1</button>' : ''}
+            </div>
+          </div>
+        </div>
+        <div class="episode-list" id="lv-ch-list"></div>
+      `;
+      if (chapters.length) {
+        $('lv-play-first').addEventListener('click', () => playPodcastEpisode(chapters[0], showObj));
+      }
+      const list = $('lv-ch-list');
+      chapters.forEach((ch) => {
+        const row = document.createElement('div');
+        row.className = 'episode-row';
+        row.innerHTML = `
+          <div class="episode-info">
+            <div class="episode-title">${escapeHtml(ch.title)}</div>
+            <div class="episode-meta">${ch.duration ? `<span>${formatTime(ch.duration)}</span>` : ''}</div>
+          </div>
+          <div class="episode-actions">
+            <button type="button" class="btn-primary lv-play-btn" style="padding:7px 14px;font-size:12px">Play</button>
+            <button type="button" class="copy-btn lv-off-btn" title="Save chapter offline">↓</button>
+          </div>
+        `;
+        row.querySelector('.lv-play-btn').addEventListener('click', () => playPodcastEpisode(ch, showObj));
+        row.querySelector('.lv-off-btn').addEventListener('click', (e) => cachePodcastEpisodeOffline(ch, showObj, e.currentTarget));
+        list.appendChild(row);
+      });
+    } catch (err) {
+      vc.innerHTML = `<div class="empty-state"><h3>Couldn't load LibriVox chapters</h3><p>${escapeHtml(err.message)}</p></div>`;
+    }
+  }
 
   // Graceful image error fallback so broken/missing artwork never shows a broken icon
   $('player-art').addEventListener('error', () => {
