@@ -2232,3 +2232,11 @@ svg {
   color: var(--text-secondary);
   font-size: 11.5px;
 }
+
+/* Per-Device Text & UI Scale (safe for iOS PWA 100dvh layout) */
+.view-container,
+.modal-card,
+.np-info-row,
+.np-lyrics-content {
+  zoom: var(--ui-scale, 1);
+}

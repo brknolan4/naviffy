@@ -86,7 +86,8 @@
     showPodcastsOnHome: true,
     offlineCapMB: 500, // 0 = Unlimited
     offlineBitRate: '192', // '0' = Original, '192', '128'
-    autoDeletePlayedPods: true
+    autoDeletePlayedPods: true,
+    uiScale: 1
   };
 
   function loadSettings() {
@@ -98,9 +99,15 @@
     }
   }
 
+  function applyUiScale() {
+    const scale = Number(state.settings?.uiScale || 1);
+    document.documentElement.style.setProperty('--ui-scale', String(scale));
+  }
+
   function saveSettings(next) {
     state.settings = { ...state.settings, ...next };
     localStorage.setItem(SETTINGS_KEY, JSON.stringify(state.settings));
+    applyUiScale();
   }
 
   function loadPinnedRadios() {
@@ -2587,6 +2594,18 @@
           <h3>Interface &amp; Data</h3>
           <div class="settings-row">
             <div>
+              <div class="settings-label">Text &amp; UI Size (This Device)</div>
+              <div class="settings-desc">Zoom text and cards on iPhone or Mac independently</div>
+            </div>
+            <select id="setting-ui-scale" class="settings-select">
+              <option value="0.9"${Number(s.uiScale) === 0.9 ? ' selected' : ''}>Small (90%)</option>
+              <option value="1"${Number(s.uiScale || 1) === 1 ? ' selected' : ''}>Normal (100%)</option>
+              <option value="1.15"${Number(s.uiScale) === 1.15 ? ' selected' : ''}>Large (115%)</option>
+              <option value="1.3"${Number(s.uiScale) === 1.3 ? ' selected' : ''}>Extra Large (130%)</option>
+            </select>
+          </div>
+          <div class="settings-row">
+            <div>
               <div class="settings-label">Show Quick Picks on Home</div>
               <div class="settings-desc">Recent album tiles below the greeting</div>
             </div>
@@ -2741,6 +2760,11 @@
       a.click();
       URL.revokeObjectURL(url);
       showToast(`Exported ${state.podcasts.length} podcast(s)`);
+    });
+
+    $('setting-ui-scale').addEventListener('change', (e) => {
+      saveSettings({ uiScale: Number(e.target.value) });
+      showToast(`UI Size set to ${Math.round(Number(e.target.value) * 100)}%`);
     });
 
     $('setting-quickpicks').addEventListener('change', (e) => {
@@ -3691,6 +3715,7 @@
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker.register('/sw.js').catch(() => {});
   }
+  applyUiScale();
   renderEqModalState();
   init();
 })();
