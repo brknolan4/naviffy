@@ -94,7 +94,7 @@ function rewriteHlsPlaylist(body, baseUrl) {
     .join('\n');
 }
 
-function proxyRequest(targetUrl, req, res, redirectsLeft = 5, isRadio = false) {
+function proxyRequest(targetUrl, req, res, redirectsLeft = 10, isRadio = false) {
   let parsed;
   try {
     parsed = new URL(targetUrl);
@@ -893,7 +893,7 @@ function savePodcastStore(store) {
   fs.renameSync(tmp, PODCASTS_FILE);
 }
 
-function fetchText(targetUrl, redirectsLeft = 5, timeoutMs = 8000) {
+function fetchText(targetUrl, redirectsLeft = 8, timeoutMs = 10000, maxItems = 80) {
   return new Promise((resolve, reject) => {
     let parsed;
     try {
@@ -902,6 +902,14 @@ function fetchText(targetUrl, redirectsLeft = 5, timeoutMs = 8000) {
       return reject(new Error('Invalid URL'));
     }
     const client = parsed.protocol === 'https:' ? https : http;
+    let settled = false;
+    const done = (val, isErr = false) => {
+      if (settled) return;
+      settled = true;
+      if (isErr) reject(val);
+      else resolve(val);
+    };
+
     const req = client.request(
       parsed,
       {
@@ -919,30 +927,39 @@ function fetchText(targetUrl, redirectsLeft = 5, timeoutMs = 8000) {
         ) {
           const next = new URL(res.headers.location, parsed).toString();
           res.resume();
-          return resolve(fetchText(next, redirectsLeft - 1, timeoutMs));
+          return resolve(fetchText(next, redirectsLeft - 1, timeoutMs, maxItems));
         }
         if (res.statusCode < 200 || res.statusCode >= 300) {
           res.resume();
-          return reject(new Error(`HTTP ${res.statusCode}`));
+          return done(new Error(`HTTP ${res.statusCode}`), true);
         }
         const chunks = [];
         let size = 0;
+        let itemCount = 0;
         res.on('data', (c) => {
           chunks.push(c);
           size += c.length;
-          if (size > 6 * 1024 * 1024) {
+          const str = c.toString('utf8');
+          const matches = str.match(/<\/item>/gi);
+          if (matches) itemCount += matches.length;
+          // Stop early once we have the newest episodes (fast on massive daily feeds like The Daily!)
+          if ((maxItems > 0 && itemCount >= maxItems) || size > 4 * 1024 * 1024) {
             req.destroy();
-            reject(new Error('Feed too large'));
+            done(Buffer.concat(chunks, size).toString('utf8'));
           }
         });
-        res.on('end', () => resolve(Buffer.concat(chunks, size).toString('utf8')));
+        res.on('end', () => done(Buffer.concat(chunks, size).toString('utf8')));
+        res.on('error', (err) => {
+          if (size > 0 && itemCount > 0) done(Buffer.concat(chunks, size).toString('utf8'));
+          else done(err, true);
+        });
       }
     );
     req.setTimeout(timeoutMs, () => {
       req.destroy();
-      reject(new Error('Feed request timed out'));
+      done(new Error('Feed request timed out'), true);
     });
-    req.on('error', reject);
+    req.on('error', (err) => done(err, true));
     req.end();
   });
 }
@@ -1145,7 +1162,7 @@ const server = http.createServer(async (req, res) => {
   if (pathname === '/api/radio-proxy' && req.method === 'GET') {
     const streamUrl = urlObj.searchParams.get('url');
     if (!streamUrl) return sendJson(res, 400, { error: 'Missing url parameter' });
-    return proxyRequest(streamUrl, req, res, 5, true);
+    return proxyRequest(streamUrl, req, res, 10, true);
   }
 
   // Fetch live ICY/HLS now-playing metadata for a radio stream
