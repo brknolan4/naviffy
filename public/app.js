@@ -36,7 +36,8 @@
     maxBitRate: '0', // '0' = Original / Lossless
     syncIntervalSec: 10,
     radioMetaIntervalSec: 12,
-    showQuickPicks: true
+    showQuickPicks: true,
+    slskdUrl: ''
   };
 
   function loadSettings() {
@@ -153,6 +154,8 @@
   const state = {
     auth: null, // { serverUrl, username, salt, token }
     hasDefaultServer: false,
+    defaultSlskdUrl: '',
+    pendingPlaylistSongIds: [],
     view: 'home',
     history: [],
     libraryTab: 'albums',
@@ -228,7 +231,11 @@
       q.set('_server', state.auth.serverUrl);
     }
     for (const [k, v] of Object.entries(params)) {
-      if (v !== undefined && v !== null && v !== '') {
+      if (Array.isArray(v)) {
+        v.forEach((item) => {
+          if (item !== undefined && item !== null && item !== '') q.append(k, String(item));
+        });
+      } else if (v !== undefined && v !== null && v !== '') {
         q.set(k, String(v));
       }
     }
@@ -269,6 +276,7 @@
     try {
       const cfg = await fetch('/api/config').then((r) => r.json());
       state.hasDefaultServer = Boolean(cfg.hasDefaultServer);
+      state.defaultSlskdUrl = (cfg.defaultSlskdUrl || '').replace(/\/+$/, '');
       if (state.hasDefaultServer) {
         $('server-url').placeholder = 'Using Docker default (optional override)';
       }
@@ -521,6 +529,49 @@
     }
   }
 
+  function getEffectiveSlskdUrl() {
+    return (state.settings?.slskdUrl || state.defaultSlskdUrl || '').trim().replace(/\/+$/, '');
+  }
+
+  async function openInSoulseek(artist, title) {
+    const query = artist ? `${artist} - ${title}` : title;
+    if (!query) return;
+    try {
+      await navigator.clipboard.writeText(query);
+    } catch {
+      // ignore clipboard errors
+    }
+    const base = getEffectiveSlskdUrl();
+    if (!base) {
+      showToast(`Copied "${query}" — set your Soulseek URL in Settings to open directly`);
+      return;
+    }
+    showToast(`Copied "${query}" — paste into Soulseek search`);
+    window.open(`${base}/searches`, '_blank', 'noopener');
+  }
+
+  async function fetchRadioTrackArtwork(stationId, artist, title) {
+    if (!title) return;
+    try {
+      const params = new URLSearchParams();
+      if (artist) params.set('artist', artist);
+      params.set('title', title);
+      const data = await fetch(`/api/track-artwork?${params.toString()}`).then((r) => r.json());
+      if (
+        state.currentItem?.type === 'radio' &&
+        String(state.currentItem.id) === String(stationId) &&
+        state.radioNowPlaying?.title === title
+      ) {
+        state.radioNowPlaying.artworkUrl = data.artworkUrl || null;
+        if (data.album) state.radioNowPlaying.album = data.album;
+        updatePlayerUI();
+        updateMediaSession();
+      }
+    } catch {
+      // ignore artwork lookup errors
+    }
+  }
+
   async function fetchRadioNowPlaying(station) {
     if (!station || state.currentItem?.type !== 'radio' || state.currentItem.id !== station.id) return;
     try {
@@ -531,19 +582,18 @@
 
       const prevRaw = state.radioNowPlaying?.raw || '';
       const nextRaw = data.raw || data.title || '';
-      if (nextRaw) {
+      if (nextRaw && nextRaw !== prevRaw) {
         state.radioNowPlaying = {
           title: data.title || nextRaw,
           artist: data.artist || null,
-          raw: nextRaw
+          raw: nextRaw,
+          artworkUrl: null,
+          album: null
         };
-      }
-      if (nextRaw !== prevRaw) {
-        if (state.radioNowPlaying?.title) {
-          recordRadioTrack(state.radioNowPlaying, station.name);
-        }
+        recordRadioTrack(state.radioNowPlaying, station.name);
         updatePlayerUI();
         updateMediaSession();
+        fetchRadioTrackArtwork(station.id, state.radioNowPlaying.artist, state.radioNowPlaying.title);
       }
     } catch {
       // ignore transient metadata errors
@@ -633,10 +683,14 @@
             if (aMatch) artist = aMatch[1].trim();
           }
           if (title) {
-            state.radioNowPlaying = { title, artist, raw: artist ? `${artist} - ${title}` : title };
-            recordRadioTrack(state.radioNowPlaying, station.name);
-            updatePlayerUI();
-            updateMediaSession();
+            const raw = artist ? `${artist} - ${title}` : title;
+            if (state.radioNowPlaying?.raw !== raw) {
+              state.radioNowPlaying = { title, artist, raw, artworkUrl: null, album: null };
+              recordRadioTrack(state.radioNowPlaying, station.name);
+              updatePlayerUI();
+              updateMediaSession();
+              fetchRadioTrackArtwork(station.id, artist, title);
+            }
           }
         } catch {
           // ignore ID3 parse errors
@@ -780,6 +834,7 @@
     if (!item) {
       $('player-bar').classList.remove('is-live');
       $('player-live-pill').classList.add('hidden');
+      $('player-slsk-btn').classList.add('hidden');
       $('player-title').textContent = 'Not Playing';
       $('player-subtitle').textContent = 'Select a song or radio station';
       $('player-art').classList.add('hidden');
@@ -804,6 +859,7 @@
 
     $('player-bar').classList.toggle('is-live', isRadio && playing);
     $('player-live-pill').classList.toggle('hidden', !(isRadio && playing));
+    $('player-slsk-btn').classList.toggle('hidden', !(isRadio && radioMeta?.title));
     $('player-title').textContent = title;
     $('player-subtitle').textContent = subtitle;
     $('np-title').textContent = title;
@@ -812,7 +868,9 @@
       ? `${playing ? '● LIVE' : 'LIVE RADIO'} • ${item.name.toUpperCase()}`
       : (item.album || 'NOW PLAYING').toUpperCase();
 
-    const art = !isRadio && item.coverArt ? coverUrl(item.coverArt, 500) : '';
+    const art = isRadio
+      ? (radioMeta?.artworkUrl || '')
+      : (item.coverArt ? coverUrl(item.coverArt, 500) : '');
     if (art) {
       $('player-art').src = art;
       $('player-art').classList.remove('hidden');
@@ -845,12 +903,14 @@
     const item = state.currentItem;
     const isRadio = item.type === 'radio';
     const radioMeta = isRadio ? state.radioNowPlaying : null;
-    const art = !isRadio && item.coverArt ? coverUrl(item.coverArt, 512) : '/icon.svg';
+    const art = isRadio
+      ? (radioMeta?.artworkUrl || '/icon.svg')
+      : (item.coverArt ? coverUrl(item.coverArt, 512) : '/icon.svg');
 
     navigator.mediaSession.metadata = new MediaMetadata({
       title: isRadio ? (radioMeta?.title || item.name) : item.title,
       artist: isRadio ? (radioMeta?.artist || 'Live Radio') : item.artist || 'Unknown Artist',
-      album: isRadio ? item.name : item.album || '',
+      album: isRadio ? (radioMeta?.album || item.name) : item.album || '',
       artwork: [{ src: art, sizes: '512x512', type: 'image/png' }]
     });
 
@@ -886,6 +946,12 @@
   $('np-prev').addEventListener('click', playPrev);
   $('player-star-btn').addEventListener('click', (e) => { e.stopPropagation(); toggleStarCurrent(); });
   $('np-star-btn').addEventListener('click', toggleStarCurrent);
+  $('player-slsk-btn').addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (state.radioNowPlaying?.title) {
+      openInSoulseek(state.radioNowPlaying.artist, state.radioNowPlaying.title);
+    }
+  });
 
   function toggleShuffle() {
     state.shuffle = !state.shuffle;
@@ -1130,7 +1196,7 @@
     return card;
   }
 
-  function createTrackRow(song, idx, allSongs) {
+  function createTrackRow(song, idx, allSongs, playlistCtx = null) {
     const row = document.createElement('div');
     const isActive = state.currentItem?.type === 'song' && state.currentItem.id === song.id;
     row.className = `track-row${isActive ? ' active' : ''}`;
@@ -1141,11 +1207,34 @@
         <div class="track-artist">${escapeHtml(song.artist || '')}</div>
       </div>
       <div class="track-duration">${formatTime(song.duration)}</div>
-      <button class="icon-btn star-btn${song.starred ? ' starred' : ''}" aria-label="Favorite">
-        <svg viewBox="0 0 24 24"><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/></svg>
-      </button>
+      <div class="track-actions">
+        <button class="icon-btn add-pl-btn" title="Add to playlist" aria-label="Add to playlist">
+          <svg viewBox="0 0 24 24"><path d="M14 10H2v2h12v-2zm0-4H2v2h12V6zm4 8v-4h-2v4h-4v2h4v4h2v-4h4v-2h-4zM2 16h8v-2H2v2z"/></svg>
+        </button>
+        ${playlistCtx ? `<button class="icon-btn remove-pl-btn" title="Remove from playlist" aria-label="Remove from playlist"><svg viewBox="0 0 24 24"><path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg></button>` : ''}
+        <button class="icon-btn star-btn${song.starred ? ' starred' : ''}" aria-label="Favorite">
+          <svg viewBox="0 0 24 24"><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/></svg>
+        </button>
+      </div>
     `;
     row.addEventListener('click', () => playSongList(allSongs, idx));
+    row.querySelector('.add-pl-btn').addEventListener('click', (e) => {
+      e.stopPropagation();
+      openAddToPlaylistModal([song.id], song.title);
+    });
+    if (playlistCtx) {
+      row.querySelector('.remove-pl-btn').addEventListener('click', async (e) => {
+        e.stopPropagation();
+        try {
+          await api('updatePlaylist', { playlistId: playlistCtx.playlistId, songIndexToRemove: idx });
+          showToast('Removed from playlist');
+          loadPlaylistsSidebar();
+          renderPlaylist(playlistCtx.playlistId);
+        } catch (err) {
+          showToast(`Remove failed: ${err.message}`);
+        }
+      });
+    }
     row.querySelector('.star-btn').addEventListener('click', async (e) => {
       e.stopPropagation();
       const starred = Boolean(song.starred);
@@ -1257,7 +1346,10 @@
           <div class="history-title">${escapeHtml(entry.title)}</div>
           <div class="history-sub">${escapeHtml(entry.artist || 'Unknown Artist')} • ${escapeHtml(entry.station)} • ${formatRelativeTime(entry.ts)}</div>
         </div>
-        <button class="copy-btn" title="Copy Artist - Title for Soulseek">Copy</button>
+        <div style="display:flex;gap:6px;flex-shrink:0">
+          <button class="copy-btn" title="Copy Artist - Title">Copy</button>
+          <button class="slsk-pill-btn hist-slsk-btn" title="Copy &amp; open Soulseek search">Soulseek ↗</button>
+        </div>
       `;
       row.querySelector('.copy-btn').addEventListener('click', async () => {
         try {
@@ -1266,6 +1358,9 @@
         } catch {
           showToast(copyText);
         }
+      });
+      row.querySelector('.hist-slsk-btn').addEventListener('click', () => {
+        openInSoulseek(entry.artist, entry.title);
       });
       list.appendChild(row);
     });
@@ -1652,6 +1747,16 @@
               <option value="0"${Number(s.radioMetaIntervalSec) === 0 ? ' selected' : ''}>Off</option>
             </select>
           </div>
+          <div class="settings-row" style="flex-direction:column;align-items:stretch;gap:8px">
+            <div>
+              <div class="settings-label">Soulseek (slskd) URL</div>
+              <div class="settings-desc">Enables 1-click "Soulseek ↗" lookup from live radio tracks</div>
+            </div>
+            <div class="radio-dir-search-row" style="margin-bottom:0">
+              <input type="url" id="setting-slskd-url" class="radio-filter-input" style="flex:1" placeholder="${escapeHtml(state.defaultSlskdUrl || 'http://192.168.1.50:5030')}" value="${escapeHtml(s.slskdUrl || '')}" />
+              <button type="button" id="setting-slskd-save" class="btn-secondary" style="padding:7px 12px;font-size:12px">Save</button>
+            </div>
+          </div>
         </div>
 
         <div class="settings-card">
@@ -1731,6 +1836,12 @@
         startRadioMetadataPolling(state.currentItem);
       }
       showToast('Radio metadata polling updated');
+    });
+
+    $('setting-slskd-save').addEventListener('click', () => {
+      const val = $('setting-slskd-url').value.trim().replace(/\/+$/, '');
+      saveSettings({ slskdUrl: val });
+      showToast(val ? 'Soulseek URL saved' : 'Using default Soulseek URL');
     });
 
     $('setting-quickpicks').addEventListener('change', (e) => {
@@ -1884,11 +1995,20 @@
         });
       } else if (state.libraryTab === 'playlists') {
         await loadPlaylistsSidebar();
+        body.innerHTML = `
+          <div class="section-header" style="margin-bottom:16px">
+            <h2>Your Playlists</h2>
+            <button id="lib-new-playlist-btn" class="btn-primary" style="padding:8px 14px;font-size:13px">+ New Playlist</button>
+          </div>
+          <div id="lib-pl-grid"></div>
+        `;
+        $('lib-new-playlist-btn').addEventListener('click', openCreatePlaylistModal);
+        const plWrap = $('lib-pl-grid');
         if (!state.playlists.length) {
-          body.innerHTML = '<div class="empty-state"><h3>No playlists yet</h3></div>';
+          plWrap.innerHTML = '<div class="empty-state"><h3>No playlists yet</h3><p>Tap <strong>+ New Playlist</strong> to create your first playlist.</p></div>';
           return;
         }
-        body.innerHTML = '<div class="card-grid"></div>';
+        plWrap.innerHTML = '<div class="card-grid"></div>';
         state.playlists.forEach((pl) => {
           const card = document.createElement('div');
           card.className = 'media-card';
@@ -1900,7 +2020,7 @@
             <div class="media-card-sub">${pl.songCount || 0} tracks</div>
           `;
           card.addEventListener('click', () => navigate('playlist', { id: pl.id }));
-          body.querySelector('.card-grid').appendChild(card);
+          plWrap.querySelector('.card-grid').appendChild(card);
         });
       } else if (state.libraryTab === 'favorites') {
         const res = await api('getStarred2');
@@ -1936,6 +2056,7 @@
             <div class="detail-actions">
               <button id="album-play-btn" class="btn-primary">Play</button>
               <button id="album-shuffle-btn" class="btn-secondary">Shuffle</button>
+              <button id="album-add-pl-btn" class="btn-secondary">+ Playlist</button>
             </div>
           </div>
         </div>
@@ -1946,6 +2067,9 @@
       $('album-shuffle-btn').addEventListener('click', () => {
         const shuffled = songs.slice().sort(() => Math.random() - 0.5);
         playSongList(shuffled, 0);
+      });
+      $('album-add-pl-btn').addEventListener('click', () => {
+        openAddToPlaylistModal(songs.map((s) => s.id), `${album.name} (${songs.length} tracks)`);
       });
 
       const list = vc.querySelector('.track-list');
@@ -2003,6 +2127,8 @@
             <div class="detail-actions">
               <button id="pl-play-btn" class="btn-primary">Play</button>
               <button id="pl-shuffle-btn" class="btn-secondary">Shuffle</button>
+              <button id="pl-rename-btn" class="btn-secondary">Rename</button>
+              <button id="pl-delete-btn" class="btn-secondary">Delete</button>
             </div>
           </div>
         </div>
@@ -2014,9 +2140,36 @@
         const shuffled = songs.slice().sort(() => Math.random() - 0.5);
         playSongList(shuffled, 0);
       });
+      $('pl-rename-btn').addEventListener('click', async () => {
+        const nextName = prompt('Rename playlist:', pl.name);
+        if (!nextName || !nextName.trim() || nextName.trim() === pl.name) return;
+        try {
+          await api('updatePlaylist', { playlistId: pl.id, name: nextName.trim() });
+          showToast(`Renamed to "${nextName.trim()}"`);
+          await loadPlaylistsSidebar();
+          renderPlaylist(pl.id);
+        } catch (err) {
+          showToast(`Rename failed: ${err.message}`);
+        }
+      });
+      $('pl-delete-btn').addEventListener('click', async () => {
+        if (!confirm(`Delete playlist "${pl.name}"?`)) return;
+        try {
+          await api('deletePlaylist', { id: pl.id });
+          showToast(`Deleted "${pl.name}"`);
+          await loadPlaylistsSidebar();
+          navigate('library', null, false);
+        } catch (err) {
+          showToast(`Delete failed: ${err.message}`);
+        }
+      });
 
       const list = vc.querySelector('.track-list');
-      songs.forEach((s, i) => list.appendChild(createTrackRow(s, i, songs)));
+      if (!songs.length) {
+        list.innerHTML = '<div class="empty-state"><h3>This playlist is empty</h3><p>Click the <strong>+</strong> icon on any song or album to add tracks here.</p></div>';
+      } else {
+        songs.forEach((s, i) => list.appendChild(createTrackRow(s, i, songs, { playlistId: pl.id })));
+      }
     } catch (err) {
       vc.innerHTML = `<div class="empty-state"><h3>Couldn't load playlist</h3><p>${escapeHtml(err.message)}</p></div>`;
     }
@@ -2033,6 +2186,91 @@
     const list = vc.querySelector('.track-list');
     state.queue.forEach((s, i) => list.appendChild(createTrackRow(s, i, state.queue)));
   }
+
+  // --- Playlist Management Modals ---
+  function openCreatePlaylistModal() {
+    $('new-playlist-name').value = '';
+    $('playlist-create-modal').classList.remove('hidden');
+    setTimeout(() => $('new-playlist-name')?.focus(), 40);
+  }
+
+  $('new-playlist-btn').addEventListener('click', openCreatePlaylistModal);
+  $('playlist-create-close').addEventListener('click', () => $('playlist-create-modal').classList.add('hidden'));
+  $('playlist-create-modal').addEventListener('click', (e) => {
+    if (e.target.id === 'playlist-create-modal') $('playlist-create-modal').classList.add('hidden');
+  });
+
+  $('playlist-create-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const name = $('new-playlist-name').value.trim();
+    if (!name) return;
+    try {
+      const res = await api('createPlaylist', { name });
+      $('playlist-create-modal').classList.add('hidden');
+      showToast(`Created playlist "${name}"`);
+      await loadPlaylistsSidebar();
+      const newId = res.playlist?.id;
+      if (newId) navigate('playlist', { id: newId });
+      else if (state.view === 'library') renderLibrary();
+    } catch (err) {
+      showToast(`Could not create playlist: ${err.message}`);
+    }
+  });
+
+  async function openAddToPlaylistModal(songIds, label = '') {
+    if (!songIds || !songIds.length) return;
+    state.pendingPlaylistSongIds = songIds;
+    $('add-to-pl-title').textContent = label ? `Add "${label}"` : 'Add to Playlist';
+    $('quick-pl-name').value = '';
+    $('add-to-playlist-modal').classList.remove('hidden');
+
+    const listEl = $('add-to-pl-list');
+    listEl.innerHTML = '<div class="radio-dir-empty">Loading playlists...</div>';
+    await loadPlaylistsSidebar();
+
+    if (!state.playlists.length) {
+      listEl.innerHTML = '<div class="radio-dir-empty">No playlists yet — create one below!</div>';
+      return;
+    }
+
+    listEl.innerHTML = '';
+    state.playlists.forEach((pl) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'pl-pick-btn';
+      btn.innerHTML = `<span>${escapeHtml(pl.name)}</span><span style="font-size:12px;opacity:0.7">${pl.songCount || 0} tracks</span>`;
+      btn.addEventListener('click', async () => {
+        try {
+          await api('updatePlaylist', { playlistId: pl.id, songIdToAdd: state.pendingPlaylistSongIds });
+          $('add-to-playlist-modal').classList.add('hidden');
+          showToast(`Added to "${pl.name}"`);
+          loadPlaylistsSidebar();
+        } catch (err) {
+          showToast(`Could not add: ${err.message}`);
+        }
+      });
+      listEl.appendChild(btn);
+    });
+  }
+
+  $('add-to-pl-close').addEventListener('click', () => $('add-to-playlist-modal').classList.add('hidden'));
+  $('add-to-playlist-modal').addEventListener('click', (e) => {
+    if (e.target.id === 'add-to-playlist-modal') $('add-to-playlist-modal').classList.add('hidden');
+  });
+
+  $('quick-create-pl-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const name = $('quick-pl-name').value.trim();
+    if (!name) return;
+    try {
+      await api('createPlaylist', { name, songId: state.pendingPlaylistSongIds });
+      $('add-to-playlist-modal').classList.add('hidden');
+      showToast(`Created "${name}" & added tracks`);
+      loadPlaylistsSidebar();
+    } catch (err) {
+      showToast(`Create failed: ${err.message}`);
+    }
+  });
 
   init();
 })();

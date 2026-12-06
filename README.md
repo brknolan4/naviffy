@@ -83,6 +83,7 @@ Open **`http://localhost:3000`**.
 | --- | --- | --- |
 | `PORT` | `3000` | Port the Node.js server listens on inside the container (`docker-compose.yml` maps host `3005` → container `3000`). |
 | `NAVIDROME_URL` | *(empty)* | Optional default Navidrome base URL (e.g. `http://192.168.1.50:4533`). If omitted, users enter it on the login screen. |
+| `SLSKD_URL` | *(empty)* | Optional default Soulseek (`slskd`) web UI URL (e.g. `http://192.168.1.50:5030`) for 1-click track lookup from live radio. |
 
 ---
 

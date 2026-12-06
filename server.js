@@ -7,6 +7,8 @@ const crypto = require('crypto');
 const PORT = Number(process.env.PORT) || 3000;
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const DEFAULT_NAVIDROME_URL = (process.env.NAVIDROME_URL || '').replace(/\/+$/, '');
+const DEFAULT_SLSKD_URL = (process.env.SLSKD_URL || '').replace(/\/+$/, '');
+const artworkCache = new Map();
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -588,6 +590,47 @@ function probeRadioStream(targetUrl, redirectsLeft = 5) {
   });
 }
 
+async function fetchTrackArtwork(artist, title) {
+  const a = String(artist || '').trim();
+  const t = String(title || '').trim();
+  const term = [a, t].filter(Boolean).join(' ');
+  if (!term) return { artworkUrl: null, album: null };
+
+  const cacheKey = term.toLowerCase();
+  if (artworkCache.has(cacheKey)) {
+    return artworkCache.get(cacheKey);
+  }
+
+  try {
+    const params = new URLSearchParams({
+      term,
+      media: 'music',
+      entity: 'song',
+      limit: '3'
+    });
+    const data = await fetchJson(`https://itunes.apple.com/search?${params.toString()}`, 5000);
+    const results = Array.isArray(data?.results) ? data.results : [];
+    const hit = results[0];
+    const result = hit?.artworkUrl100
+      ? {
+          artworkUrl: hit.artworkUrl100.replace(/100x100bb/i, '600x600bb'),
+          album: hit.collectionName || null,
+          artist: hit.artistName || a || null,
+          title: hit.trackName || t || null
+        }
+      : { artworkUrl: null, album: null };
+
+    if (artworkCache.size >= 200) {
+      const firstKey = artworkCache.keys().next().value;
+      artworkCache.delete(firstKey);
+    }
+    artworkCache.set(cacheKey, result);
+    return result;
+  } catch {
+    return { artworkUrl: null, album: null };
+  }
+}
+
 function serveStatic(reqPath, res) {
   const safePath = path.normalize(reqPath === '/' ? '/index.html' : reqPath).replace(/^(\.\.[/\\])+/, '');
   let filePath = path.join(PUBLIC_DIR, safePath);
@@ -609,7 +652,8 @@ const server = http.createServer(async (req, res) => {
   if (pathname === '/api/config' && req.method === 'GET') {
     return sendJson(res, 200, {
       hasDefaultServer: Boolean(DEFAULT_NAVIDROME_URL),
-      defaultServerLabel: DEFAULT_NAVIDROME_URL ? 'Server Configured' : ''
+      defaultServerLabel: DEFAULT_NAVIDROME_URL ? 'Server Configured' : '',
+      defaultSlskdUrl: DEFAULT_SLSKD_URL || ''
     });
   }
 
@@ -684,6 +728,14 @@ const server = http.createServer(async (req, res) => {
     if (!streamUrl) return sendJson(res, 400, { error: 'Missing url parameter' });
     const info = await probeRadioStream(streamUrl);
     return sendJson(res, 200, info);
+  }
+
+  // Lookup album artwork for live radio tracks (via iTunes Search API)
+  if (pathname === '/api/track-artwork' && req.method === 'GET') {
+    const artist = urlObj.searchParams.get('artist') || '';
+    const title = urlObj.searchParams.get('title') || '';
+    const art = await fetchTrackArtwork(artist, title);
+    return sendJson(res, 200, art);
   }
 
   // Static PWA assets
