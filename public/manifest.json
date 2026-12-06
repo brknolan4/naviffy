@@ -1,0 +1,18 @@
+{
+  "name": "Navify — Music & Radio",
+  "short_name": "Navify",
+  "description": "Modern dark-mode music and live radio player for Navidrome",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#121212",
+  "theme_color": "#121212",
+  "orientation": "portrait-primary",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

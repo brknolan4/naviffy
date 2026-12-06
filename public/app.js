@@ -1,0 +1,1295 @@
+(() => {
+  const STORAGE_KEY = 'navify_auth_v1';
+  const RADIO_GRADIENTS = [
+    'linear-gradient(135deg, #1db954 0%, #0f5f2c 100%)',
+    'linear-gradient(135deg, #e13300 0%, #7a1c00 100%)',
+    'linear-gradient(135deg, #2d46b9 0%, #162361 100%)',
+    'linear-gradient(135deg, #8d67ab 0%, #463159 100%)',
+    'linear-gradient(135deg, #d84000 0%, #6b2000 100%)',
+    'linear-gradient(135deg, #0d73ec 0%, #073873 100%)',
+    'linear-gradient(135deg, #bc5900 0%, #5c2b00 100%)',
+    'linear-gradient(135deg, #e8115b 0%, #75082e 100%)'
+  ];
+
+  const state = {
+    auth: null, // { serverUrl, username, salt, token }
+    hasDefaultServer: false,
+    view: 'home',
+    history: [],
+    libraryTab: 'albums',
+    radios: [],
+    playlists: [],
+    queue: [],
+    queueIndex: -1,
+    currentItem: null, // { type: 'song' | 'radio', ... }
+    isPlaying: false,
+    shuffle: false,
+    repeat: false,
+    hls: null,
+    libraryCount: null,
+    lastScan: null,
+    wasScanning: false,
+    syncTimer: null,
+    radioNowPlaying: null,
+    radioMetaTimer: null
+  };
+
+  // DOM helpers
+  const $ = (id) => document.getElementById(id);
+  const audio = $('audio-el');
+
+  // --- Utilities ---
+  function escapeHtml(str) {
+    return String(str || '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  function formatTime(sec) {
+    if (!Number.isFinite(sec) || sec < 0) return '0:00';
+    const m = Math.floor(sec / 60);
+    const s = Math.floor(sec % 60);
+    return `${m}:${s < 10 ? '0' : ''}${s}`;
+  }
+
+  function showToast(msg) {
+    const el = $('toast');
+    el.textContent = msg;
+    el.classList.remove('hidden');
+    clearTimeout(showToast._timer);
+    showToast._timer = setTimeout(() => el.classList.add('hidden'), 2600);
+  }
+
+  function getGreeting() {
+    const hr = new Date().getHours();
+    if (hr < 12) return 'Good morning';
+    if (hr < 18) return 'Good afternoon';
+    return 'Good evening';
+  }
+
+  // --- Subsonic API Client ---
+  function buildSubsonicUrl(endpoint, params = {}) {
+    const q = new URLSearchParams({
+      u: state.auth.username,
+      t: state.auth.token,
+      s: state.auth.salt,
+      v: '1.16.1',
+      c: 'Navify',
+      f: 'json'
+    });
+    if (state.auth.serverUrl) {
+      q.set('_server', state.auth.serverUrl);
+    }
+    for (const [k, v] of Object.entries(params)) {
+      if (v !== undefined && v !== null && v !== '') {
+        q.set(k, String(v));
+      }
+    }
+    return `/api/subsonic/${encodeURIComponent(endpoint)}?${q.toString()}`;
+  }
+
+  async function api(endpoint, params = {}) {
+    const url = buildSubsonicUrl(endpoint, params);
+    const res = await fetch(url);
+    if (!res.ok) {
+      throw new Error(`Server returned HTTP ${res.status}`);
+    }
+    const data = await res.json();
+    const sub = data['subsonic-response'];
+    if (!sub || sub.status !== 'ok') {
+      throw new Error(sub?.error?.message || 'Subsonic API error');
+    }
+    return sub;
+  }
+
+  function coverUrl(id, size = 300) {
+    if (!id) return '';
+    return buildSubsonicUrl('getCoverArt', { id, size });
+  }
+
+  function songStreamUrl(id) {
+    return buildSubsonicUrl('stream', { id });
+  }
+
+  // --- Authentication ---
+  async function init() {
+    try {
+      const cfg = await fetch('/api/config').then((r) => r.json());
+      state.hasDefaultServer = Boolean(cfg.hasDefaultServer);
+      if (state.hasDefaultServer) {
+        $('server-url').placeholder = 'Using Docker default (optional override)';
+      }
+    } catch {
+      // ignore
+    }
+
+    const saved = localStorage.getItem(STORAGE_KEY);
+    if (saved) {
+      try {
+        state.auth = JSON.parse(saved);
+        await api('ping');
+        enterApp();
+        return;
+      } catch {
+        state.auth = null;
+        localStorage.removeItem(STORAGE_KEY);
+      }
+    }
+
+    showLogin();
+  }
+
+  function showLogin() {
+    $('app-shell').classList.add('hidden');
+    $('login-screen').classList.remove('hidden');
+  }
+
+  async function enterApp() {
+    $('login-screen').classList.add('hidden');
+    $('app-shell').classList.remove('hidden');
+    audio.volume = parseFloat($('volume-bar').value) || 0.9;
+    await Promise.allSettled([loadPlaylistsSidebar(), loadRadios()]);
+    navigate('home', null, false);
+    startLibrarySync();
+  }
+
+  $('login-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const errEl = $('login-error');
+    errEl.classList.add('hidden');
+
+    const rawUrl = $('server-url').value.trim().replace(/\/+$/, '');
+    const username = $('username').value.trim();
+    const password = $('password').value;
+
+    if (!rawUrl && !state.hasDefaultServer) {
+      errEl.textContent = 'Please enter your Navidrome server URL (e.g., http://192.168.1.50:4533).';
+      errEl.classList.remove('hidden');
+      return;
+    }
+
+    const btn = $('login-btn');
+    btn.disabled = true;
+    btn.textContent = 'Connecting...';
+
+    try {
+      const tokenRes = await fetch('/api/auth-token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password })
+      });
+      if (!tokenRes.ok) throw new Error('Could not generate auth token');
+      const { salt, token } = await tokenRes.json();
+
+      // Strip accidental /app suffix if user pasted the full browser URL
+      const cleanUrl = rawUrl.replace(/\/app(\/.*)?$/, '');
+      state.auth = { serverUrl: cleanUrl, username, salt, token };
+      await api('ping');
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(state.auth));
+      await enterApp();
+    } catch (err) {
+      state.auth = null;
+      errEl.textContent = `Connection failed: ${err.message}`;
+      errEl.classList.remove('hidden');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Connect';
+    }
+  });
+
+  function signOut() {
+    stopLibrarySync();
+    stopPlayback();
+    localStorage.removeItem(STORAGE_KEY);
+    state.auth = null;
+    state.history = [];
+    showLogin();
+  }
+
+  // --- Live Library Sync (auto-detects new Navidrome scans) ---
+  async function checkLibraryUpdates() {
+    if (!state.auth || document.visibilityState !== 'visible') return;
+    try {
+      const res = await api('getScanStatus');
+      const status = res.scanStatus || {};
+      const count = typeof status.count === 'number' ? status.count : null;
+      const lastScan = status.lastScan || null;
+      const scanning = Boolean(status.scanning);
+
+      if (state.libraryCount === null && state.lastScan === null) {
+        state.libraryCount = count;
+        state.lastScan = lastScan;
+        state.wasScanning = scanning;
+        return;
+      }
+
+      const countChanged = count !== null && state.libraryCount !== null && count !== state.libraryCount;
+      const scanUpdated = Boolean(lastScan && state.lastScan && lastScan !== state.lastScan);
+      const scanJustFinished = state.wasScanning && !scanning;
+
+      state.libraryCount = count;
+      state.lastScan = lastScan;
+      state.wasScanning = scanning;
+
+      if (!scanning && (countChanged || scanUpdated || scanJustFinished)) {
+        const scrollTop = $('main-content').scrollTop;
+        if (state.view === 'home') {
+          await renderHome();
+          $('main-content').scrollTop = scrollTop;
+        } else if (state.view === 'library') {
+          await renderLibrary();
+          $('main-content').scrollTop = scrollTop;
+        }
+        loadPlaylistsSidebar();
+        if (countChanged || scanUpdated) {
+          showToast('New music detected — library updated');
+        }
+      }
+    } catch {
+      // ignore transient network errors
+    }
+  }
+
+  function startLibrarySync() {
+    stopLibrarySync();
+    state.libraryCount = null;
+    state.lastScan = null;
+    state.wasScanning = false;
+    checkLibraryUpdates();
+    state.syncTimer = setInterval(checkLibraryUpdates, 10000);
+  }
+
+  function stopLibrarySync() {
+    if (state.syncTimer) {
+      clearInterval(state.syncTimer);
+      state.syncTimer = null;
+    }
+  }
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+      checkLibraryUpdates();
+    }
+  });
+
+  $('logout-btn').addEventListener('click', signOut);
+  $('mobile-logout-btn').addEventListener('click', signOut);
+
+  // --- Data Loaders ---
+  async function loadRadios() {
+    try {
+      const res = await api('getInternetRadioStations');
+      state.radios = res.internetRadioStations?.internetRadioStation || [];
+    } catch {
+      state.radios = [];
+    }
+  }
+
+  async function loadPlaylistsSidebar() {
+    try {
+      const res = await api('getPlaylists');
+      state.playlists = res.playlists?.playlist || [];
+      const container = $('sidebar-playlists');
+      container.innerHTML = '';
+      if (!state.playlists.length) {
+        container.innerHTML = '<div style="padding:8px 12px;font-size:13px;color:var(--text-muted)">No playlists yet</div>';
+        return;
+      }
+      state.playlists.forEach((pl) => {
+        const btn = document.createElement('button');
+        btn.className = 'sidebar-playlist-item';
+        btn.textContent = pl.name;
+        btn.addEventListener('click', () => navigate('playlist', { id: pl.id, name: pl.name }));
+        container.appendChild(btn);
+      });
+    } catch {
+      // ignore
+    }
+  }
+
+  // --- Navigation ---
+  function navigate(view, params = null, pushHistory = true) {
+    if (pushHistory && state.view) {
+      state.history.push({ view: state.view, params: state.viewParams });
+    }
+    state.view = view;
+    state.viewParams = params;
+
+    // Update active nav highlight
+    document.querySelectorAll('.nav-item, .mobile-nav-item').forEach((el) => {
+      el.classList.toggle('active', el.dataset.view === view);
+    });
+
+    $('back-btn').classList.toggle('hidden', state.history.length === 0);
+    $('main-content').scrollTop = 0;
+
+    if (view === 'home') renderHome();
+    else if (view === 'search') renderSearch();
+    else if (view === 'radio') renderRadio();
+    else if (view === 'library') renderLibrary();
+    else if (view === 'album') renderAlbum(params.id);
+    else if (view === 'artist') renderArtist(params.id);
+    else if (view === 'playlist') renderPlaylist(params.id);
+    else if (view === 'queue') renderQueue();
+  }
+
+  $('back-btn').addEventListener('click', () => {
+    const prev = state.history.pop();
+    if (prev) navigate(prev.view, prev.params, false);
+  });
+
+  document.querySelectorAll('.nav-item, .mobile-nav-item').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.history = [];
+      navigate(btn.dataset.view, null, false);
+    });
+  });
+
+  // --- Audio Engine (Music + Live Radio + HLS + Media Session) ---
+  function destroyHls() {
+    if (state.hls) {
+      state.hls.destroy();
+      state.hls = null;
+    }
+  }
+
+  function stopRadioMetadataPolling() {
+    if (state.radioMetaTimer) {
+      clearInterval(state.radioMetaTimer);
+      state.radioMetaTimer = null;
+    }
+  }
+
+  async function fetchRadioNowPlaying(station) {
+    if (!station || state.currentItem?.type !== 'radio' || state.currentItem.id !== station.id) return;
+    try {
+      const res = await fetch(`/api/radio-metadata?url=${encodeURIComponent(station.streamUrl)}`);
+      if (!res.ok) return;
+      const data = await res.json();
+      if (state.currentItem?.type !== 'radio' || state.currentItem.id !== station.id) return;
+
+      const prevRaw = state.radioNowPlaying?.raw || '';
+      const nextRaw = data.raw || data.title || '';
+      if (nextRaw) {
+        state.radioNowPlaying = {
+          title: data.title || nextRaw,
+          artist: data.artist || null,
+          raw: nextRaw
+        };
+      }
+      if (nextRaw !== prevRaw) {
+        updatePlayerUI();
+        updateMediaSession();
+      }
+    } catch {
+      // ignore transient metadata errors
+    }
+  }
+
+  function startRadioMetadataPolling(station) {
+    stopRadioMetadataPolling();
+    state.radioNowPlaying = null;
+    fetchRadioNowPlaying(station);
+    state.radioMetaTimer = setInterval(() => {
+      if (!audio.paused && state.currentItem?.type === 'radio' && state.currentItem.id === station.id) {
+        fetchRadioNowPlaying(station);
+      }
+    }, 12000);
+  }
+
+  function stopPlayback() {
+    stopRadioMetadataPolling();
+    state.radioNowPlaying = null;
+    destroyHls();
+    audio.pause();
+    audio.removeAttribute('src');
+    audio.load();
+    state.isPlaying = false;
+    state.currentItem = null;
+    updatePlayerUI();
+  }
+
+  function playSongList(songs, startIndex = 0) {
+    if (!songs || !songs.length) return;
+    state.queue = songs.slice();
+    state.queueIndex = startIndex;
+    playSongAt(startIndex);
+  }
+
+  function playSongAt(index) {
+    if (index < 0 || index >= state.queue.length) return;
+    stopRadioMetadataPolling();
+    state.radioNowPlaying = null;
+    state.queueIndex = index;
+    const song = state.queue[index];
+    state.currentItem = { type: 'song', ...song };
+
+    destroyHls();
+    audio.src = songStreamUrl(song.id);
+    audio.play().catch((err) => showToast(`Playback error: ${err.message}`));
+    updatePlayerUI();
+    updateMediaSession();
+  }
+
+  function playRadioStation(station) {
+    state.currentItem = { type: 'radio', ...station };
+    state.radioNowPlaying = null;
+    destroyHls();
+
+    const rawUrl = station.streamUrl;
+    const isHls = /\.m3u8(\?|$)/i.test(rawUrl);
+
+    if (isHls) {
+      if (audio.canPlayType('application/vnd.apple.mpegurl')) {
+        // Native HLS support (iPhone Safari / Mac Safari)
+        audio.src = rawUrl;
+        audio.play().catch((err) => showToast(`Stream error: ${err.message}`));
+      } else if (window.Hls && window.Hls.isSupported()) {
+        // HLS.js for Chrome / Firefox / Edge
+        state.hls = new window.Hls();
+        state.hls.loadSource(rawUrl);
+        state.hls.attachMedia(audio);
+        state.hls.on(window.Hls.Events.MANIFEST_PARSED, () => {
+          audio.play().catch((err) => showToast(`Stream error: ${err.message}`));
+        });
+        state.hls.on(window.Hls.Events.FRAG_PARSING_METADATA, (_, data) => {
+          try {
+            let title = null;
+            let artist = null;
+            for (const sample of data.samples || []) {
+              const str = new TextDecoder('utf-8', { fatal: false }).decode(sample.data || new Uint8Array());
+              const tMatch = str.match(/TIT2.{0,8}?([A-Za-z0-9][^\x00]{1,120})/);
+              const aMatch = str.match(/TPE1.{0,8}?([A-Za-z0-9][^\x00]{1,120})/);
+              if (tMatch) title = tMatch[1].trim();
+              if (aMatch) artist = aMatch[1].trim();
+            }
+            if (title) {
+              state.radioNowPlaying = { title, artist, raw: artist ? `${artist} - ${title}` : title };
+              updatePlayerUI();
+              updateMediaSession();
+            }
+          } catch {
+            // ignore ID3 parse errors
+          }
+        });
+        state.hls.on(window.Hls.Events.ERROR, (_, data) => {
+          if (data.fatal) showToast('Could not load HLS radio stream');
+        });
+      } else {
+        showToast('HLS streams are not supported in this browser');
+      }
+    } else {
+      // Proxy through Pi server to avoid CORS or HTTP-on-HTTPS mixed-content blocks
+      audio.src = `/api/radio-proxy?url=${encodeURIComponent(rawUrl)}`;
+      audio.play().catch((err) => showToast(`Stream error: ${err.message}`));
+    }
+
+    updatePlayerUI();
+    updateMediaSession();
+    startRadioMetadataPolling(station);
+  }
+
+  function togglePlayPause() {
+    if (!state.currentItem) return;
+    if (audio.paused) {
+      audio.play().catch(() => {});
+    } else {
+      audio.pause();
+    }
+  }
+
+  function playNext() {
+    if (!state.queue.length || state.currentItem?.type === 'radio') return;
+    if (state.repeat) {
+      playSongAt(state.queueIndex);
+      return;
+    }
+    if (state.shuffle && state.queue.length > 1) {
+      let nextIdx = state.queueIndex;
+      while (nextIdx === state.queueIndex) {
+        nextIdx = Math.floor(Math.random() * state.queue.length);
+      }
+      playSongAt(nextIdx);
+      return;
+    }
+    if (state.queueIndex + 1 < state.queue.length) {
+      playSongAt(state.queueIndex + 1);
+    }
+  }
+
+  function playPrev() {
+    if (!state.queue.length || state.currentItem?.type === 'radio') return;
+    if (audio.currentTime > 3) {
+      audio.currentTime = 0;
+      return;
+    }
+    if (state.queueIndex > 0) {
+      playSongAt(state.queueIndex - 1);
+    }
+  }
+
+  async function toggleStarCurrent() {
+    if (!state.currentItem || state.currentItem.type !== 'song') return;
+    const isStarred = Boolean(state.currentItem.starred);
+    try {
+      await api(isStarred ? 'unstar' : 'star', { id: state.currentItem.id });
+      state.currentItem.starred = isStarred ? null : new Date().toISOString();
+      if (state.queue[state.queueIndex]) {
+        state.queue[state.queueIndex].starred = state.currentItem.starred;
+      }
+      updatePlayerUI();
+      showToast(isStarred ? 'Removed from Favorites' : 'Saved to Favorites');
+    } catch {
+      showToast('Could not update favorite');
+    }
+  }
+
+  function updatePlayerUI() {
+    const item = state.currentItem;
+    const isRadio = item?.type === 'radio';
+    const playing = !audio.paused && Boolean(item);
+    state.isPlaying = playing;
+
+    // Icons
+    $('icon-play').classList.toggle('hidden', playing);
+    $('icon-pause').classList.toggle('hidden', !playing);
+    $('np-icon-play').classList.toggle('hidden', playing);
+    $('np-icon-pause').classList.toggle('hidden', !playing);
+
+    if (!item) {
+      $('player-bar').classList.remove('is-live');
+      $('player-live-pill').classList.add('hidden');
+      $('player-title').textContent = 'Not Playing';
+      $('player-subtitle').textContent = 'Select a song or radio station';
+      $('player-art').classList.add('hidden');
+      $('player-art-placeholder').classList.remove('hidden');
+      $('player-star-btn').classList.add('hidden');
+      $('np-star-btn').classList.add('hidden');
+      syncActiveRadioCards();
+      return;
+    }
+
+    const radioMeta = isRadio ? state.radioNowPlaying : null;
+    const title = isRadio ? (radioMeta?.title || item.name) : item.title;
+    const subtitle = isRadio
+      ? radioMeta?.artist
+        ? `${radioMeta.artist} • ${item.name}`
+        : radioMeta?.title
+          ? item.name
+          : playing
+            ? 'PLAYING LIVE'
+            : 'LIVE RADIO (PAUSED)'
+      : `${item.artist || 'Unknown Artist'}${item.album ? ' • ' + item.album : ''}`;
+
+    $('player-bar').classList.toggle('is-live', isRadio && playing);
+    $('player-live-pill').classList.toggle('hidden', !(isRadio && playing));
+    $('player-title').textContent = title;
+    $('player-subtitle').textContent = subtitle;
+    $('np-title').textContent = title;
+    $('np-subtitle').textContent = isRadio && radioMeta?.artist ? radioMeta.artist : subtitle;
+    $('np-context').textContent = isRadio
+      ? `${playing ? '● LIVE' : 'LIVE RADIO'} • ${item.name.toUpperCase()}`
+      : (item.album || 'NOW PLAYING').toUpperCase();
+
+    const art = !isRadio && item.coverArt ? coverUrl(item.coverArt, 500) : '';
+    if (art) {
+      $('player-art').src = art;
+      $('player-art').classList.remove('hidden');
+      $('player-art-placeholder').classList.add('hidden');
+      $('np-art').src = art;
+      $('np-art').classList.remove('hidden');
+      $('np-art-placeholder').classList.add('hidden');
+    } else {
+      $('player-art').classList.add('hidden');
+      $('player-art-placeholder').classList.remove('hidden');
+      $('np-art').classList.add('hidden');
+      $('np-art-placeholder').classList.remove('hidden');
+    }
+
+    const showStar = !isRadio;
+    $('player-star-btn').classList.toggle('hidden', !showStar);
+    $('np-star-btn').classList.toggle('hidden', !showStar);
+    $('player-star-btn').classList.toggle('starred', Boolean(item.starred));
+    $('np-star-btn').classList.toggle('starred', Boolean(item.starred));
+
+    // Hide seek bar for live radio
+    $('desktop-progress-row').style.visibility = isRadio ? 'hidden' : 'visible';
+    $('np-progress-wrap').style.visibility = isRadio ? 'hidden' : 'visible';
+
+    syncActiveRadioCards();
+  }
+
+  function updateMediaSession() {
+    if (!('mediaSession' in navigator) || !state.currentItem) return;
+    const item = state.currentItem;
+    const isRadio = item.type === 'radio';
+    const radioMeta = isRadio ? state.radioNowPlaying : null;
+    const art = !isRadio && item.coverArt ? coverUrl(item.coverArt, 512) : '/icon.svg';
+
+    navigator.mediaSession.metadata = new MediaMetadata({
+      title: isRadio ? (radioMeta?.title || item.name) : item.title,
+      artist: isRadio ? (radioMeta?.artist || 'Live Radio') : item.artist || 'Unknown Artist',
+      album: isRadio ? item.name : item.album || '',
+      artwork: [{ src: art, sizes: '512x512', type: 'image/png' }]
+    });
+
+    navigator.mediaSession.setActionHandler('play', () => audio.play());
+    navigator.mediaSession.setActionHandler('pause', () => audio.pause());
+    navigator.mediaSession.setActionHandler('previoustrack', playPrev);
+    navigator.mediaSession.setActionHandler('nexttrack', playNext);
+  }
+
+  // Audio events
+  audio.addEventListener('play', updatePlayerUI);
+  audio.addEventListener('pause', updatePlayerUI);
+  audio.addEventListener('ended', playNext);
+  audio.addEventListener('timeupdate', () => {
+    if (state.currentItem?.type === 'radio') return;
+    const dur = audio.duration || state.currentItem?.duration || 0;
+    const cur = audio.currentTime || 0;
+    const pct = dur ? (cur / dur) * 100 : 0;
+    $('seek-bar').value = pct;
+    $('np-seek-bar').value = pct;
+    $('time-current').textContent = formatTime(cur);
+    $('time-total').textContent = formatTime(dur);
+    $('np-time-current').textContent = formatTime(cur);
+    $('np-time-total').textContent = formatTime(dur);
+  });
+
+  // Player controls
+  $('btn-play').addEventListener('click', (e) => { e.stopPropagation(); togglePlayPause(); });
+  $('np-play').addEventListener('click', togglePlayPause);
+  $('btn-next').addEventListener('click', playNext);
+  $('np-next').addEventListener('click', playNext);
+  $('btn-prev').addEventListener('click', playPrev);
+  $('np-prev').addEventListener('click', playPrev);
+  $('player-star-btn').addEventListener('click', (e) => { e.stopPropagation(); toggleStarCurrent(); });
+  $('np-star-btn').addEventListener('click', toggleStarCurrent);
+
+  function toggleShuffle() {
+    state.shuffle = !state.shuffle;
+    $('btn-shuffle').classList.toggle('active', state.shuffle);
+    $('np-shuffle').classList.toggle('active', state.shuffle);
+  }
+  function toggleRepeat() {
+    state.repeat = !state.repeat;
+    $('btn-repeat').classList.toggle('active', state.repeat);
+    $('np-repeat').classList.toggle('active', state.repeat);
+  }
+  $('btn-shuffle').addEventListener('click', toggleShuffle);
+  $('np-shuffle').addEventListener('click', toggleShuffle);
+  $('btn-repeat').addEventListener('click', toggleRepeat);
+  $('np-repeat').addEventListener('click', toggleRepeat);
+
+  $('seek-bar').addEventListener('input', (e) => {
+    if (audio.duration) audio.currentTime = (e.target.value / 100) * audio.duration;
+  });
+  $('np-seek-bar').addEventListener('input', (e) => {
+    if (audio.duration) audio.currentTime = (e.target.value / 100) * audio.duration;
+  });
+  $('volume-bar').addEventListener('input', (e) => {
+    audio.volume = parseFloat(e.target.value);
+  });
+
+  $('btn-queue').addEventListener('click', () => navigate('queue'));
+  $('np-queue-btn').addEventListener('click', () => {
+    $('now-playing-sheet').classList.add('hidden');
+    navigate('queue');
+  });
+
+  // Open full-screen mobile Now Playing sheet
+  $('player-now-trigger').addEventListener('click', () => {
+    if (window.innerWidth <= 820 && state.currentItem) {
+      $('now-playing-sheet').classList.remove('hidden');
+    }
+  });
+  $('np-close-btn').addEventListener('click', () => {
+    $('now-playing-sheet').classList.add('hidden');
+  });
+
+  // --- Shared UI Builders ---
+  function createAlbumCard(album) {
+    const card = document.createElement('div');
+    card.className = 'media-card';
+    const art = coverUrl(album.coverArt || album.id, 300);
+    card.innerHTML = `
+      <div class="media-card-art-wrap">
+        <img class="media-card-art" src="${art}" loading="lazy" alt="" />
+        <button class="media-card-play" aria-label="Play album">
+          <svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>
+        </button>
+      </div>
+      <div class="media-card-title">${escapeHtml(album.name || album.title)}</div>
+      <div class="media-card-sub">${escapeHtml(album.artist || '')}</div>
+    `;
+    card.addEventListener('click', () => navigate('album', { id: album.id }));
+    card.querySelector('.media-card-play').addEventListener('click', async (e) => {
+      e.stopPropagation();
+      try {
+        const res = await api('getAlbum', { id: album.id });
+        playSongList(res.album?.song || [], 0);
+      } catch {
+        showToast('Could not load album');
+      }
+    });
+    return card;
+  }
+
+  function syncActiveRadioCards() {
+    const activeRadioId =
+      state.currentItem?.type === 'radio' && !audio.paused ? String(state.currentItem.id) : null;
+    const meta = state.radioNowPlaying;
+    const nowText = meta?.artist && meta?.title
+      ? `♪ ${meta.artist} — ${meta.title}`
+      : meta?.title
+        ? `♪ ${meta.title}`
+        : '';
+
+    document.querySelectorAll('.radio-card[data-radio-id]').forEach((card) => {
+      const isPlaying = activeRadioId !== null && card.dataset.radioId === activeRadioId;
+      card.classList.toggle('is-playing', isPlaying);
+      const badge = card.querySelector('.live-badge');
+      if (badge) {
+        badge.classList.toggle('active', isPlaying);
+        badge.innerHTML = isPlaying
+          ? `<span class="live-dot"></span>PLAYING LIVE<span class="eq-bars"><span></span><span></span><span></span></span>`
+          : `RADIO`;
+      }
+      const nowEl = card.querySelector('.radio-card-now');
+      const urlEl = card.querySelector('.radio-card-url');
+      if (nowEl && urlEl) {
+        if (isPlaying && nowText) {
+          nowEl.textContent = nowText;
+          nowEl.classList.remove('hidden');
+          urlEl.classList.add('hidden');
+        } else {
+          nowEl.textContent = '';
+          nowEl.classList.add('hidden');
+          urlEl.classList.remove('hidden');
+        }
+      }
+    });
+
+    document.querySelectorAll('.quick-card[data-radio-id]').forEach((btn) => {
+      const isPlaying = activeRadioId !== null && btn.dataset.radioId === activeRadioId;
+      btn.classList.toggle('is-playing', isPlaying);
+    });
+  }
+
+  function createRadioCard(station, idx) {
+    const card = document.createElement('div');
+    card.className = 'radio-card';
+    card.dataset.radioId = String(station.id);
+    card.style.background = RADIO_GRADIENTS[idx % RADIO_GRADIENTS.length];
+    card.innerHTML = `
+      <div class="radio-card-top">
+        <span class="live-badge">RADIO</span>
+        <button class="radio-delete-btn" title="Remove station" aria-label="Remove station">
+          <svg viewBox="0 0 24 24"><path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+        </button>
+      </div>
+      <div>
+        <div class="radio-card-name">${escapeHtml(station.name)}</div>
+        <div class="radio-card-now hidden"></div>
+        <div class="radio-card-url">${escapeHtml(station.streamUrl)}</div>
+      </div>
+    `;
+    card.addEventListener('click', () => playRadioStation(station));
+    card.querySelector('.radio-delete-btn').addEventListener('click', async (e) => {
+      e.stopPropagation();
+      if (!confirm(`Delete "${station.name}" from Navidrome?`)) return;
+      try {
+        await api('deleteInternetRadioStation', { id: station.id });
+        showToast('Station deleted');
+        await loadRadios();
+        if (state.view === 'radio') renderRadio();
+        else if (state.view === 'home') renderHome();
+      } catch (err) {
+        showToast(`Delete failed: ${err.message}`);
+      }
+    });
+    return card;
+  }
+
+  function createTrackRow(song, idx, allSongs) {
+    const row = document.createElement('div');
+    const isActive = state.currentItem?.type === 'song' && state.currentItem.id === song.id;
+    row.className = `track-row${isActive ? ' active' : ''}`;
+    row.innerHTML = `
+      <div class="track-num">${song.track || idx + 1}</div>
+      <div class="track-info">
+        <div class="track-title">${escapeHtml(song.title)}</div>
+        <div class="track-artist">${escapeHtml(song.artist || '')}</div>
+      </div>
+      <div class="track-duration">${formatTime(song.duration)}</div>
+      <button class="icon-btn star-btn${song.starred ? ' starred' : ''}" aria-label="Favorite">
+        <svg viewBox="0 0 24 24"><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/></svg>
+      </button>
+    `;
+    row.addEventListener('click', () => playSongList(allSongs, idx));
+    row.querySelector('.star-btn').addEventListener('click', async (e) => {
+      e.stopPropagation();
+      const starred = Boolean(song.starred);
+      try {
+        await api(starred ? 'unstar' : 'star', { id: song.id });
+        song.starred = starred ? null : new Date().toISOString();
+        e.currentTarget.classList.toggle('starred', !starred);
+        showToast(starred ? 'Removed from Favorites' : 'Saved to Favorites');
+      } catch {
+        showToast('Could not update favorite');
+      }
+    });
+    return row;
+  }
+
+  // --- Views ---
+  async function renderHome() {
+    $('topbar-title').textContent = 'Home';
+    const vc = $('view-container');
+    vc.innerHTML = `<div class="greeting">${getGreeting()}</div><p style="color:var(--text-secondary)">Loading your library...</p>`;
+
+    try {
+      const [recentRes, newestRes, frequentRes] = await Promise.all([
+        api('getAlbumList2', { type: 'recent', size: 6 }),
+        api('getAlbumList2', { type: 'newest', size: 12 }),
+        api('getAlbumList2', { type: 'frequent', size: 12 }),
+        loadRadios()
+      ]);
+
+      const recent = recentRes.albumList2?.album || [];
+      const newest = newestRes.albumList2?.album || [];
+      const frequent = frequentRes.albumList2?.album || [];
+
+      vc.innerHTML = `<div class="greeting">${getGreeting()}</div>`;
+
+      // Quick Picks (top radios + recent albums)
+      const quickItems = [
+        ...state.radios.slice(0, 2).map((r) => ({ kind: 'radio', data: r })),
+        ...recent.slice(0, 4).map((a) => ({ kind: 'album', data: a }))
+      ];
+
+      if (quickItems.length) {
+        const qGrid = document.createElement('div');
+        qGrid.className = 'quick-grid';
+        quickItems.forEach((item) => {
+          const btn = document.createElement('button');
+          btn.className = 'quick-card';
+          if (item.kind === 'radio') {
+            btn.dataset.radioId = String(item.data.id);
+            btn.innerHTML = `
+              <div class="quick-card-art">
+                <svg viewBox="0 0 24 24"><path d="M3.24 6.15C2.51 6.43 2 7.17 2 8v12a2 2 0 002 2h16a2 2 0 002-2V8a2 2 0 00-2-2H8.3l8.26-3.34L15.88 1 3.24 6.15zM7 20a3 3 0 110-6 3 3 0 010 6z"/></svg>
+              </div>
+              <div class="quick-card-title">${escapeHtml(item.data.name)}</div>
+            `;
+            btn.addEventListener('click', () => playRadioStation(item.data));
+          } else {
+            btn.innerHTML = `
+              <img class="quick-card-art" src="${coverUrl(item.data.coverArt || item.data.id, 150)}" alt="" />
+              <div class="quick-card-title">${escapeHtml(item.data.name)}</div>
+            `;
+            btn.addEventListener('click', () => navigate('album', { id: item.data.id }));
+          }
+          qGrid.appendChild(btn);
+        });
+        vc.appendChild(qGrid);
+      }
+
+      // Live Radio section
+      if (state.radios.length) {
+        const sec = document.createElement('section');
+        sec.className = 'section';
+        sec.innerHTML = `
+          <div class="section-header">
+            <h2>Live Radio</h2>
+            <button class="btn-ghost-sm" id="home-see-radio">See all</button>
+          </div>
+          <div class="radio-grid"></div>
+        `;
+        const rGrid = sec.querySelector('.radio-grid');
+        state.radios.slice(0, 4).forEach((s, i) => rGrid.appendChild(createRadioCard(s, i)));
+        sec.querySelector('#home-see-radio').addEventListener('click', () => navigate('radio'));
+        vc.appendChild(sec);
+      }
+
+      // Recently Added Albums
+      if (newest.length) {
+        const sec = document.createElement('section');
+        sec.className = 'section';
+        sec.innerHTML = `<div class="section-header"><h2>Recently Added</h2></div><div class="card-grid"></div>`;
+        const grid = sec.querySelector('.card-grid');
+        newest.forEach((a) => grid.appendChild(createAlbumCard(a)));
+        vc.appendChild(sec);
+      }
+
+      // Most Played
+      if (frequent.length) {
+        const sec = document.createElement('section');
+        sec.className = 'section';
+        sec.innerHTML = `<div class="section-header"><h2>Jump Back In</h2></div><div class="card-grid"></div>`;
+        const grid = sec.querySelector('.card-grid');
+        frequent.forEach((a) => grid.appendChild(createAlbumCard(a)));
+        vc.appendChild(sec);
+      }
+
+      syncActiveRadioCards();
+    } catch (err) {
+      vc.innerHTML = `<div class="empty-state"><h3>Couldn't load Home</h3><p>${escapeHtml(err.message)}</p></div>`;
+    }
+  }
+
+  async function renderRadio() {
+    $('topbar-title').textContent = 'Live Radio';
+    const vc = $('view-container');
+    await loadRadios();
+
+    vc.innerHTML = `
+      <div class="section-header">
+        <h2>Your Radio Stations</h2>
+        <button id="open-add-radio" class="btn-primary" style="padding:9px 16px;font-size:13px">+ Add Station</button>
+      </div>
+      <div id="radio-list-container"></div>
+    `;
+
+    $('open-add-radio').addEventListener('click', () => {
+      $('radio-form-error').classList.add('hidden');
+      $('radio-modal').classList.remove('hidden');
+    });
+
+    const container = $('radio-list-container');
+    if (!state.radios.length) {
+      container.innerHTML = `
+        <div class="empty-state">
+          <h3>No radio stations yet</h3>
+          <p>Tap <strong>+ Add Station</strong> to add local FM/NPR streams (MP3, AAC, or HLS .m3u8).</p>
+        </div>
+      `;
+      return;
+    }
+
+    const grid = document.createElement('div');
+    grid.className = 'radio-grid';
+    state.radios.forEach((s, i) => grid.appendChild(createRadioCard(s, i)));
+    container.appendChild(grid);
+    syncActiveRadioCards();
+  }
+
+  // Add Radio Modal handlers
+  $('radio-modal-close').addEventListener('click', () => $('radio-modal').classList.add('hidden'));
+  $('radio-modal').addEventListener('click', (e) => {
+    if (e.target.id === 'radio-modal') $('radio-modal').classList.add('hidden');
+  });
+  $('radio-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const errEl = $('radio-form-error');
+    errEl.classList.add('hidden');
+    const name = $('radio-name').value.trim();
+    const streamUrl = $('radio-url').value.trim();
+    const homepageUrl = $('radio-home').value.trim();
+    try {
+      await api('createInternetRadioStation', { name, streamUrl, homepageUrl });
+      $('radio-form').reset();
+      $('radio-modal').classList.add('hidden');
+      showToast(`Added ${name}`);
+      await loadRadios();
+      renderRadio();
+    } catch (err) {
+      errEl.textContent = err.message;
+      errEl.classList.remove('hidden');
+    }
+  });
+
+  function renderSearch() {
+    $('topbar-title').textContent = 'Search';
+    const vc = $('view-container');
+    vc.innerHTML = `
+      <div class="search-bar-wrap">
+        <svg viewBox="0 0 24 24"><path d="M15.5 14h-.79l-.28-.27A6.471 6.471 0 0016 9.5 6.5 6.5 0 109.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></svg>
+        <input id="search-input" class="search-input" type="search" placeholder="Artists, albums, songs, or radio..." autofocus />
+      </div>
+      <div id="search-results">
+        <div class="empty-state"><h3>Search your music &amp; radio</h3><p>Start typing to find anything on your Navidrome server.</p></div>
+      </div>
+    `;
+
+    let debounce;
+    $('search-input').addEventListener('input', (e) => {
+      clearTimeout(debounce);
+      const q = e.target.value.trim();
+      debounce = setTimeout(() => runSearch(q), 250);
+    });
+  }
+
+  async function runSearch(query) {
+    const out = $('search-results');
+    if (!query) {
+      out.innerHTML = `<div class="empty-state"><h3>Search your music &amp; radio</h3></div>`;
+      return;
+    }
+
+    try {
+      const res = await api('search3', { query, artistCount: 8, albumCount: 12, songCount: 20 });
+      const r = res.searchResult3 || {};
+      const songs = r.song || [];
+      const albums = r.album || [];
+      const artists = r.artist || [];
+      const matchingRadios = state.radios.filter((st) =>
+        st.name.toLowerCase().includes(query.toLowerCase())
+      );
+
+      out.innerHTML = '';
+
+      if (!songs.length && !albums.length && !artists.length && !matchingRadios.length) {
+        out.innerHTML = `<div class="empty-state"><h3>No results for "${escapeHtml(query)}"</h3></div>`;
+        return;
+      }
+
+      if (matchingRadios.length) {
+        const sec = document.createElement('section');
+        sec.className = 'section';
+        sec.innerHTML = `<div class="section-header"><h2>Radio Stations</h2></div><div class="radio-grid"></div>`;
+        matchingRadios.forEach((st, i) => sec.querySelector('.radio-grid').appendChild(createRadioCard(st, i)));
+        out.appendChild(sec);
+      }
+
+      if (songs.length) {
+        const sec = document.createElement('section');
+        sec.className = 'section';
+        sec.innerHTML = `<div class="section-header"><h2>Songs</h2></div><div class="track-list"></div>`;
+        songs.forEach((s, i) => sec.querySelector('.track-list').appendChild(createTrackRow(s, i, songs)));
+        out.appendChild(sec);
+      }
+
+      if (albums.length) {
+        const sec = document.createElement('section');
+        sec.className = 'section';
+        sec.innerHTML = `<div class="section-header"><h2>Albums</h2></div><div class="card-grid"></div>`;
+        albums.forEach((a) => sec.querySelector('.card-grid').appendChild(createAlbumCard(a)));
+        out.appendChild(sec);
+      }
+
+      if (artists.length) {
+        const sec = document.createElement('section');
+        sec.className = 'section';
+        sec.innerHTML = `<div class="section-header"><h2>Artists</h2></div><div class="card-grid"></div>`;
+        artists.forEach((ar) => {
+          const card = document.createElement('div');
+          card.className = 'media-card';
+          card.innerHTML = `
+            <div class="media-card-art-wrap round">
+              <img class="media-card-art" src="${coverUrl(ar.coverArt || ar.id, 300)}" loading="lazy" alt="" />
+            </div>
+            <div class="media-card-title">${escapeHtml(ar.name)}</div>
+            <div class="media-card-sub">Artist</div>
+          `;
+          card.addEventListener('click', () => navigate('artist', { id: ar.id }));
+          sec.querySelector('.card-grid').appendChild(card);
+        });
+        out.appendChild(sec);
+      }
+    } catch (err) {
+      out.innerHTML = `<div class="empty-state"><h3>Search failed</h3><p>${escapeHtml(err.message)}</p></div>`;
+    }
+  }
+
+  async function renderLibrary() {
+    $('topbar-title').textContent = 'Your Library';
+    const vc = $('view-container');
+    vc.innerHTML = `
+      <div class="pill-tabs">
+        <button class="pill-tab${state.libraryTab === 'albums' ? ' active' : ''}" data-tab="albums">Albums</button>
+        <button class="pill-tab${state.libraryTab === 'artists' ? ' active' : ''}" data-tab="artists">Artists</button>
+        <button class="pill-tab${state.libraryTab === 'playlists' ? ' active' : ''}" data-tab="playlists">Playlists</button>
+        <button class="pill-tab${state.libraryTab === 'favorites' ? ' active' : ''}" data-tab="favorites">Favorites</button>
+      </div>
+      <div id="library-body"><p style="color:var(--text-secondary)">Loading...</p></div>
+    `;
+
+    vc.querySelectorAll('.pill-tab').forEach((tab) => {
+      tab.addEventListener('click', () => {
+        state.libraryTab = tab.dataset.tab;
+        renderLibrary();
+      });
+    });
+
+    const body = $('library-body');
+    try {
+      if (state.libraryTab === 'albums') {
+        const res = await api('getAlbumList2', { type: 'alphabeticalByName', size: 100 });
+        const albums = res.albumList2?.album || [];
+        body.innerHTML = '<div class="card-grid"></div>';
+        albums.forEach((a) => body.querySelector('.card-grid').appendChild(createAlbumCard(a)));
+      } else if (state.libraryTab === 'artists') {
+        const res = await api('getArtists');
+        const indexes = res.artists?.index || [];
+        const artists = indexes.flatMap((idx) => idx.artist || []);
+        body.innerHTML = '<div class="card-grid"></div>';
+        artists.forEach((ar) => {
+          const card = document.createElement('div');
+          card.className = 'media-card';
+          card.innerHTML = `
+            <div class="media-card-art-wrap round">
+              <img class="media-card-art" src="${coverUrl(ar.coverArt || ar.id, 300)}" loading="lazy" alt="" />
+            </div>
+            <div class="media-card-title">${escapeHtml(ar.name)}</div>
+            <div class="media-card-sub">${ar.albumCount || 0} albums</div>
+          `;
+          card.addEventListener('click', () => navigate('artist', { id: ar.id }));
+          body.querySelector('.card-grid').appendChild(card);
+        });
+      } else if (state.libraryTab === 'playlists') {
+        await loadPlaylistsSidebar();
+        if (!state.playlists.length) {
+          body.innerHTML = '<div class="empty-state"><h3>No playlists yet</h3></div>';
+          return;
+        }
+        body.innerHTML = '<div class="card-grid"></div>';
+        state.playlists.forEach((pl) => {
+          const card = document.createElement('div');
+          card.className = 'media-card';
+          card.innerHTML = `
+            <div class="media-card-art-wrap">
+              <img class="media-card-art" src="${coverUrl(pl.coverArt || pl.id, 300)}" loading="lazy" alt="" />
+            </div>
+            <div class="media-card-title">${escapeHtml(pl.name)}</div>
+            <div class="media-card-sub">${pl.songCount || 0} tracks</div>
+          `;
+          card.addEventListener('click', () => navigate('playlist', { id: pl.id }));
+          body.querySelector('.card-grid').appendChild(card);
+        });
+      } else if (state.libraryTab === 'favorites') {
+        const res = await api('getStarred2');
+        const songs = res.starred2?.song || [];
+        if (!songs.length) {
+          body.innerHTML = '<div class="empty-state"><h3>No favorites yet</h3><p>Tap the heart on any song to save it here.</p></div>';
+          return;
+        }
+        body.innerHTML = '<div class="track-list"></div>';
+        songs.forEach((s, i) => body.querySelector('.track-list').appendChild(createTrackRow(s, i, songs)));
+      }
+    } catch (err) {
+      body.innerHTML = `<div class="empty-state"><h3>Error</h3><p>${escapeHtml(err.message)}</p></div>`;
+    }
+  }
+
+  async function renderAlbum(id) {
+    const vc = $('view-container');
+    vc.innerHTML = '<p style="color:var(--text-secondary)">Loading album...</p>';
+    try {
+      const res = await api('getAlbum', { id });
+      const album = res.album;
+      const songs = album.song || [];
+      $('topbar-title').textContent = album.name;
+
+      vc.innerHTML = `
+        <div class="detail-hero">
+          <img class="detail-art" src="${coverUrl(album.coverArt || album.id, 500)}" alt="" />
+          <div class="detail-meta">
+            <div class="detail-type">Album</div>
+            <h1 class="detail-title">${escapeHtml(album.name)}</h1>
+            <div class="detail-sub">${escapeHtml(album.artist || '')}${album.year ? ' • ' + album.year : ''} • ${songs.length} songs</div>
+            <div class="detail-actions">
+              <button id="album-play-btn" class="btn-primary">Play</button>
+              <button id="album-shuffle-btn" class="btn-secondary">Shuffle</button>
+            </div>
+          </div>
+        </div>
+        <div class="track-list"></div>
+      `;
+
+      $('album-play-btn').addEventListener('click', () => playSongList(songs, 0));
+      $('album-shuffle-btn').addEventListener('click', () => {
+        const shuffled = songs.slice().sort(() => Math.random() - 0.5);
+        playSongList(shuffled, 0);
+      });
+
+      const list = vc.querySelector('.track-list');
+      songs.forEach((s, i) => list.appendChild(createTrackRow(s, i, songs)));
+    } catch (err) {
+      vc.innerHTML = `<div class="empty-state"><h3>Couldn't load album</h3><p>${escapeHtml(err.message)}</p></div>`;
+    }
+  }
+
+  async function renderArtist(id) {
+    const vc = $('view-container');
+    vc.innerHTML = '<p style="color:var(--text-secondary)">Loading artist...</p>';
+    try {
+      const res = await api('getArtist', { id });
+      const artist = res.artist;
+      const albums = artist.album || [];
+      $('topbar-title').textContent = artist.name;
+
+      vc.innerHTML = `
+        <div class="detail-hero">
+          <img class="detail-art" style="border-radius:50%" src="${coverUrl(artist.coverArt || artist.id, 500)}" alt="" />
+          <div class="detail-meta">
+            <div class="detail-type">Artist</div>
+            <h1 class="detail-title">${escapeHtml(artist.name)}</h1>
+            <div class="detail-sub">${albums.length} albums</div>
+          </div>
+        </div>
+        <div class="section-header"><h2>Albums</h2></div>
+        <div class="card-grid"></div>
+      `;
+
+      const grid = vc.querySelector('.card-grid');
+      albums.forEach((a) => grid.appendChild(createAlbumCard(a)));
+    } catch (err) {
+      vc.innerHTML = `<div class="empty-state"><h3>Couldn't load artist</h3><p>${escapeHtml(err.message)}</p></div>`;
+    }
+  }
+
+  async function renderPlaylist(id) {
+    const vc = $('view-container');
+    vc.innerHTML = '<p style="color:var(--text-secondary)">Loading playlist...</p>';
+    try {
+      const res = await api('getPlaylist', { id });
+      const pl = res.playlist;
+      const songs = pl.entry || [];
+      $('topbar-title').textContent = pl.name;
+
+      vc.innerHTML = `
+        <div class="detail-hero">
+          <img class="detail-art" src="${coverUrl(pl.coverArt || pl.id, 500)}" alt="" />
+          <div class="detail-meta">
+            <div class="detail-type">Playlist</div>
+            <h1 class="detail-title">${escapeHtml(pl.name)}</h1>
+            <div class="detail-sub">${songs.length} songs</div>
+            <div class="detail-actions">
+              <button id="pl-play-btn" class="btn-primary">Play</button>
+              <button id="pl-shuffle-btn" class="btn-secondary">Shuffle</button>
+            </div>
+          </div>
+        </div>
+        <div class="track-list"></div>
+      `;
+
+      $('pl-play-btn').addEventListener('click', () => playSongList(songs, 0));
+      $('pl-shuffle-btn').addEventListener('click', () => {
+        const shuffled = songs.slice().sort(() => Math.random() - 0.5);
+        playSongList(shuffled, 0);
+      });
+
+      const list = vc.querySelector('.track-list');
+      songs.forEach((s, i) => list.appendChild(createTrackRow(s, i, songs)));
+    } catch (err) {
+      vc.innerHTML = `<div class="empty-state"><h3>Couldn't load playlist</h3><p>${escapeHtml(err.message)}</p></div>`;
+    }
+  }
+
+  function renderQueue() {
+    $('topbar-title').textContent = 'Play Queue';
+    const vc = $('view-container');
+    if (!state.queue.length) {
+      vc.innerHTML = `<div class="empty-state"><h3>Your queue is empty</h3><p>Play an album or playlist to fill your queue.</p></div>`;
+      return;
+    }
+    vc.innerHTML = `<div class="section-header"><h2>Up Next</h2></div><div class="track-list"></div>`;
+    const list = vc.querySelector('.track-list');
+    state.queue.forEach((s, i) => list.appendChild(createTrackRow(s, i, state.queue)));
+  }
+
+  init();
+})();

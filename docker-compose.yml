@@ -1,0 +1,11 @@
+services:
+  navify:
+    build: .
+    container_name: navify
+    restart: unless-stopped
+    ports:
+      - "3005:3000"
+    environment:
+      # Optional: Set your Navidrome URL so you don't have to type it on login
+      # Example: http://192.168.1.50:4533 (or http://navidrome:4533 if on the same Docker network)
+      - NAVIDROME_URL=${NAVIDROME_URL:-http://192.168.1.50:4533}

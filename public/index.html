@@ -1,0 +1,271 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#121212" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Navify" />
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+  <link rel="apple-touch-icon" href="/icon.svg" />
+  <title>Navify — Music &amp; Radio</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <!-- Login Screen -->
+  <div id="login-screen" class="login-screen hidden">
+    <div class="login-card">
+      <div class="login-brand">
+        <img src="/icon.svg" alt="Navify" class="login-logo" />
+        <h1>Navify</h1>
+        <p>Your music &amp; live radio on Navidrome</p>
+      </div>
+      <form id="login-form" class="login-form">
+        <div class="field" id="server-url-field">
+          <label for="server-url">Navidrome Server URL</label>
+          <input
+            type="url"
+            id="server-url"
+            placeholder="http://192.168.1.50:4533"
+            autocomplete="url"
+          />
+          <small id="server-url-hint" class="field-hint">
+            Leave blank if configured in Docker (<code>NAVIDROME_URL</code>)
+          </small>
+        </div>
+        <div class="field">
+          <label for="username">Username</label>
+          <input type="text" id="username" placeholder="admin" required autocomplete="username" />
+        </div>
+        <div class="field">
+          <label for="password">Password</label>
+          <input type="password" id="password" placeholder="••••••••" required autocomplete="current-password" />
+        </div>
+        <div id="login-error" class="form-error hidden"></div>
+        <button type="submit" id="login-btn" class="btn-primary">Connect</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- Main App Shell -->
+  <div id="app-shell" class="app-shell hidden">
+    <!-- Desktop Sidebar -->
+    <aside class="sidebar">
+      <div class="sidebar-brand">
+        <img src="/icon.svg" alt="Navify" class="brand-icon" />
+        <span>Navify</span>
+      </div>
+      <nav class="sidebar-nav">
+        <button class="nav-item active" data-view="home">
+          <svg viewBox="0 0 24 24"><path d="M12 3l9 8h-3v9h-5v-6h-2v6H6v-9H3z"/></svg>
+          <span>Home</span>
+        </button>
+        <button class="nav-item" data-view="search">
+          <svg viewBox="0 0 24 24"><path d="M15.5 14h-.79l-.28-.27A6.471 6.471 0 0016 9.5 6.5 6.5 0 109.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></svg>
+          <span>Search</span>
+        </button>
+        <button class="nav-item" data-view="radio">
+          <svg viewBox="0 0 24 24"><path d="M3.24 6.15C2.51 6.43 2 7.17 2 8v12a2 2 0 002 2h16a2 2 0 002-2V8a2 2 0 00-2-2H8.3l8.26-3.34L15.88 1 3.24 6.15zM7 20a3 3 0 110-6 3 3 0 010 6zm13-8h-2v-2h-2v2H4V8h16v4z"/></svg>
+          <span>Radio</span>
+        </button>
+        <button class="nav-item" data-view="library">
+          <svg viewBox="0 0 24 24"><path d="M4 6H2v14c0 1.1.9 2 2 2h14v-2H4V6zm16-4H8c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2zm-3 9h-2.5v4.5a2.5 2.5 0 11-2-2.45V7h4.5v4z"/></svg>
+          <span>Your Library</span>
+        </button>
+      </nav>
+      <div class="sidebar-divider"></div>
+      <div class="sidebar-section-title">Playlists</div>
+      <div id="sidebar-playlists" class="sidebar-playlists"></div>
+      <div class="sidebar-footer">
+        <button id="logout-btn" class="btn-ghost-sm">Sign Out</button>
+      </div>
+    </aside>
+
+    <!-- Main Scrollable Content -->
+    <main class="main-content" id="main-content">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button id="back-btn" class="icon-btn hidden" aria-label="Back">
+            <svg viewBox="0 0 24 24"><path d="M15.41 7.41L14 6l-6 6 6 6 1.41-1.41L10.83 12z"/></svg>
+          </button>
+          <div id="topbar-title" class="topbar-title"></div>
+        </div>
+        <div class="topbar-right">
+          <button id="mobile-logout-btn" class="icon-btn mobile-only" title="Sign Out" aria-label="Sign Out">
+            <svg viewBox="0 0 24 24"><path d="M17 7l-1.41 1.41L18.17 11H8v2h10.17l-2.58 2.58L17 17l5-5zM4 5h8V3H4c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h8v-2H4V5z"/></svg>
+          </button>
+        </div>
+      </header>
+      <div id="view-container" class="view-container"></div>
+    </main>
+
+    <!-- Persistent Bottom Player Bar (Desktop & Mobile Mini-Player) -->
+    <footer id="player-bar" class="player-bar">
+      <div class="player-now" id="player-now-trigger">
+        <div class="player-art-wrap">
+          <img id="player-art" class="player-art hidden" alt="" />
+          <div id="player-art-placeholder" class="player-art-placeholder">
+            <svg viewBox="0 0 24 24"><path d="M12 3v10.55c-.59-.34-1.27-.55-2-.55-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4V7h4V3h-6z"/></svg>
+          </div>
+        </div>
+        <div class="player-meta">
+          <div class="player-title-row">
+            <span id="player-live-pill" class="player-live-pill hidden"><span class="live-dot"></span>LIVE</span>
+            <div id="player-title" class="player-title">Not Playing</div>
+          </div>
+          <div id="player-subtitle" class="player-subtitle">Select a song or radio station</div>
+        </div>
+        <button id="player-star-btn" class="icon-btn star-btn hidden" aria-label="Favorite">
+          <svg viewBox="0 0 24 24"><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/></svg>
+        </button>
+      </div>
+
+      <div class="player-center">
+        <div class="player-controls">
+          <button id="btn-shuffle" class="icon-btn desktop-only" title="Shuffle" aria-label="Shuffle">
+            <svg viewBox="0 0 24 24"><path d="M10.59 9.17L5.41 4 4 5.41l5.17 5.17 1.42-1.41zM14.5 4l2.04 2.04L4 18.59 5.41 20 17.96 7.46 20 9.5V4h-5.5zm.33 9.41l-1.41 1.41 3.13 3.13L14.5 20H20v-5.5l-2.04 2.04-3.13-3.13z"/></svg>
+          </button>
+          <button id="btn-prev" class="icon-btn desktop-only" title="Previous" aria-label="Previous">
+            <svg viewBox="0 0 24 24"><path d="M6 6h2v12H6zm3.5 6l8.5 6V6z"/></svg>
+          </button>
+          <button id="btn-play" class="play-circle-btn" title="Play/Pause" aria-label="Play or Pause">
+            <svg id="icon-play" viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>
+            <svg id="icon-pause" class="hidden" viewBox="0 0 24 24"><path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z"/></svg>
+          </button>
+          <button id="btn-next" class="icon-btn desktop-only" title="Next" aria-label="Next">
+            <svg viewBox="0 0 24 24"><path d="M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z"/></svg>
+          </button>
+          <button id="btn-repeat" class="icon-btn desktop-only" title="Repeat" aria-label="Repeat">
+            <svg viewBox="0 0 24 24"><path d="M7 7h10v3l4-4-4-4v3H5v6h2V7zm10 10H7v-3l-4 4 4 4v-3h12v-6h-2v4z"/></svg>
+          </button>
+        </div>
+        <div class="player-progress desktop-only" id="desktop-progress-row">
+          <span id="time-current" class="time-label">0:00</span>
+          <input type="range" id="seek-bar" class="range-slider" min="0" max="100" value="0" />
+          <span id="time-total" class="time-label">0:00</span>
+        </div>
+      </div>
+
+      <div class="player-right desktop-only">
+        <button id="btn-queue" class="icon-btn" title="Queue" aria-label="Queue">
+          <svg viewBox="0 0 24 24"><path d="M15 6H3v2h12V6zm0 4H3v2h12v-2zM3 16h8v-2H3v2zM17 6v8.18c-.31-.11-.65-.18-1-.18-1.66 0-3 1.34-3 3s1.34 3 3 3 3-1.34 3-3V8h3V6h-5z"/></svg>
+        </button>
+        <div class="volume-wrap">
+          <svg class="vol-icon" viewBox="0 0 24 24"><path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02z"/></svg>
+          <input type="range" id="volume-bar" class="range-slider volume-slider" min="0" max="1" step="0.01" value="0.9" />
+        </div>
+      </div>
+    </footer>
+
+    <!-- Mobile Bottom Navigation -->
+    <nav class="mobile-nav">
+      <button class="mobile-nav-item active" data-view="home">
+        <svg viewBox="0 0 24 24"><path d="M12 3l9 8h-3v9h-5v-6h-2v6H6v-9H3z"/></svg>
+        <span>Home</span>
+      </button>
+      <button class="mobile-nav-item" data-view="search">
+        <svg viewBox="0 0 24 24"><path d="M15.5 14h-.79l-.28-.27A6.471 6.471 0 0016 9.5 6.5 6.5 0 109.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></svg>
+        <span>Search</span>
+      </button>
+      <button class="mobile-nav-item" data-view="radio">
+        <svg viewBox="0 0 24 24"><path d="M3.24 6.15C2.51 6.43 2 7.17 2 8v12a2 2 0 002 2h16a2 2 0 002-2V8a2 2 0 00-2-2H8.3l8.26-3.34L15.88 1 3.24 6.15zM7 20a3 3 0 110-6 3 3 0 010 6zm13-8h-2v-2h-2v2H4V8h16v4z"/></svg>
+        <span>Radio</span>
+      </button>
+      <button class="mobile-nav-item" data-view="library">
+        <svg viewBox="0 0 24 24"><path d="M4 6H2v14c0 1.1.9 2 2 2h14v-2H4V6zm16-4H8c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2zm-3 9h-2.5v4.5a2.5 2.5 0 11-2-2.45V7h4.5v4z"/></svg>
+        <span>Library</span>
+      </button>
+    </nav>
+  </div>
+
+  <!-- Full-Screen Mobile Now Playing Sheet -->
+  <div id="now-playing-sheet" class="np-sheet hidden">
+    <div class="np-header">
+      <button id="np-close-btn" class="icon-btn" aria-label="Close">
+        <svg viewBox="0 0 24 24"><path d="M7.41 8.59L12 13.17l4.59-4.58L18 10l-6 6-6-6z"/></svg>
+      </button>
+      <span id="np-context" class="np-context">NOW PLAYING</span>
+      <button id="np-queue-btn" class="icon-btn" aria-label="Queue">
+        <svg viewBox="0 0 24 24"><path d="M15 6H3v2h12V6zm0 4H3v2h12v-2zM3 16h8v-2H3v2zM17 6v8.18c-.31-.11-.65-.18-1-.18-1.66 0-3 1.34-3 3s1.34 3 3 3 3-1.34 3-3V8h3V6h-5z"/></svg>
+      </button>
+    </div>
+    <div class="np-art-container">
+      <img id="np-art" class="np-art hidden" alt="" />
+      <div id="np-art-placeholder" class="np-art-placeholder">
+        <svg viewBox="0 0 24 24"><path d="M12 3v10.55c-.59-.34-1.27-.55-2-.55-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4V7h4V3h-6z"/></svg>
+      </div>
+    </div>
+    <div class="np-info-row">
+      <div class="np-titles">
+        <div id="np-title" class="np-title">Not Playing</div>
+        <div id="np-subtitle" class="np-subtitle"></div>
+      </div>
+      <button id="np-star-btn" class="icon-btn star-btn hidden" aria-label="Favorite">
+        <svg viewBox="0 0 24 24"><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/></svg>
+      </button>
+    </div>
+    <div class="np-progress" id="np-progress-wrap">
+      <input type="range" id="np-seek-bar" class="range-slider" min="0" max="100" value="0" />
+      <div class="np-times">
+        <span id="np-time-current">0:00</span>
+        <span id="np-time-total">0:00</span>
+      </div>
+    </div>
+    <div class="np-controls">
+      <button id="np-shuffle" class="icon-btn" aria-label="Shuffle">
+        <svg viewBox="0 0 24 24"><path d="M10.59 9.17L5.41 4 4 5.41l5.17 5.17 1.42-1.41zM14.5 4l2.04 2.04L4 18.59 5.41 20 17.96 7.46 20 9.5V4h-5.5zm.33 9.41l-1.41 1.41 3.13 3.13L14.5 20H20v-5.5l-2.04 2.04-3.13-3.13z"/></svg>
+      </button>
+      <button id="np-prev" class="icon-btn np-skip" aria-label="Previous">
+        <svg viewBox="0 0 24 24"><path d="M6 6h2v12H6zm3.5 6l8.5 6V6z"/></svg>
+      </button>
+      <button id="np-play" class="play-circle-btn np-play-btn" aria-label="Play or Pause">
+        <svg id="np-icon-play" viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>
+        <svg id="np-icon-pause" class="hidden" viewBox="0 0 24 24"><path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z"/></svg>
+      </button>
+      <button id="np-next" class="icon-btn np-skip" aria-label="Next">
+        <svg viewBox="0 0 24 24"><path d="M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z"/></svg>
+      </button>
+      <button id="np-repeat" class="icon-btn" aria-label="Repeat">
+        <svg viewBox="0 0 24 24"><path d="M7 7h10v3l4-4-4-4v3H5v6h2V7zm10 10H7v-3l-4 4 4 4v-3h12v-6h-2v4z"/></svg>
+      </button>
+    </div>
+  </div>
+
+  <!-- Add Radio Station Modal -->
+  <div id="radio-modal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2>Add Radio Station</h2>
+        <button id="radio-modal-close" class="icon-btn" aria-label="Close">
+          <svg viewBox="0 0 24 24"><path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+        </button>
+      </div>
+      <form id="radio-form" class="login-form">
+        <div class="field">
+          <label for="radio-name">Station Name</label>
+          <input type="text" id="radio-name" placeholder="e.g., 100.7 WZLX" required />
+        </div>
+        <div class="field">
+          <label for="radio-url">Stream URL (MP3, AAC, or HLS .m3u8)</label>
+          <input type="url" id="radio-url" placeholder="https://stream.revma.ihrhls.com/zc7730" required />
+        </div>
+        <div class="field">
+          <label for="radio-home">Homepage URL (optional)</label>
+          <input type="url" id="radio-home" placeholder="https://wzlx.iheart.com" />
+        </div>
+        <div id="radio-form-error" class="form-error hidden"></div>
+        <button type="submit" class="btn-primary">Save Station to Navidrome</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- Toast Notification -->
+  <div id="toast" class="toast hidden"></div>
+
+  <audio id="audio-el" preload="none"></audio>
+  <script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.18/dist/hls.min.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>
