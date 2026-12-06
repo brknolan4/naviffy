@@ -17,13 +17,30 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
   if (event.request.method !== 'GET') return;
 
-  // Serve cached offline audio streams directly when available
+  // Serve cached offline music tracks directly when available
   if (url.pathname === '/api/subsonic/stream') {
     const songId = url.searchParams.get('id');
     if (songId) {
       event.respondWith(
         caches.open(AUDIO_CACHE).then(async (cache) => {
-          const cached = await cache.match(`/offline-audio/${encodeURIComponent(songId)}`);
+          const cached =
+            (await cache.match(`/offline-audio/song-${encodeURIComponent(songId)}`)) ||
+            (await cache.match(`/offline-audio/${encodeURIComponent(songId)}`));
+          if (cached) return cached;
+          return fetch(event.request);
+        })
+      );
+      return;
+    }
+  }
+
+  // Serve cached offline podcast episodes directly when available
+  if (url.pathname === '/api/radio-proxy') {
+    const rawUrl = url.searchParams.get('url');
+    if (rawUrl) {
+      event.respondWith(
+        caches.open(AUDIO_CACHE).then(async (cache) => {
+          const cached = await cache.match(`/offline-audio/pod-${encodeURIComponent(rawUrl)}`);
           if (cached) return cached;
           return fetch(event.request);
         })

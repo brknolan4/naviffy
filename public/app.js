@@ -83,7 +83,10 @@
     podcastSpeed: 1,
     podcastSkipBack: 15,
     podcastSkipFwd: 30,
-    showPodcastsOnHome: true
+    showPodcastsOnHome: true,
+    offlineCapMB: 500, // 0 = Unlimited
+    offlineBitRate: '192', // '0' = Original, '192', '128'
+    autoDeletePlayedPods: true
   };
 
   function loadSettings() {
@@ -1479,13 +1482,55 @@
     });
   });
 
-  // --- Offline / Flight Mode Track Caching ---
+  // --- Offline / Flight Mode Track & Podcast Caching ---
+  function formatMB(bytes) {
+    const mb = (Number(bytes) || 0) / (1024 * 1024);
+    return mb >= 1024 ? `${(mb / 1024).toFixed(2)} GB` : `${mb.toFixed(1)} MB`;
+  }
+
+  function getOfflineBreakdown() {
+    let songCount = 0;
+    let songBytes = 0;
+    let podCount = 0;
+    let podBytes = 0;
+    for (const item of Object.values(state.offlineSongs || {})) {
+      if (!item) continue;
+      const sz = Number(item.sizeBytes || 0);
+      if (item.kind === 'podcast') {
+        podCount += 1;
+        podBytes += sz;
+      } else {
+        songCount += 1;
+        songBytes += sz;
+      }
+    }
+    return { songCount, songBytes, podCount, podBytes, totalBytes: songBytes + podBytes };
+  }
+
+  function offlineSongStreamUrl(id) {
+    const params = { id };
+    const br = Number(state.settings?.offlineBitRate ?? 192);
+    if (br > 0) {
+      params.maxBitRate = br;
+      params.format = 'mp3';
+    }
+    return buildSubsonicUrl('stream', params);
+  }
+
+  function isCapExceeded(currentBytes, addBytes = 0) {
+    const capMB = Number(state.settings?.offlineCapMB ?? 500);
+    if (!capMB || capMB <= 0) return false;
+    return currentBytes + addBytes > capMB * 1024 * 1024;
+  }
+
   async function cacheSongsOffline(songs, btnEl = null) {
     if (!('caches' in window)) {
-      showToast('Offline caching is not supported in this browser');
+      showToast('Offline caching requires HTTPS (use your Tailscale HTTPS link)');
       return;
     }
     if (!songs || !songs.length) return;
+    navigator.storage?.persist?.().catch(() => {});
+
     if (btnEl) {
       btnEl.disabled = true;
       btnEl.textContent = `Caching 0/${songs.length}...`;
@@ -1493,31 +1538,58 @@
     try {
       const cache = await caches.open(OFFLINE_AUDIO_CACHE);
       let done = 0;
+      let hitCap = false;
       for (const song of songs) {
-        const key = `/offline-audio/${encodeURIComponent(song.id)}`;
-        const existing = await cache.match(key);
+        const mapKey = String(song.id);
+        const cacheUrl = `/offline-audio/song-${encodeURIComponent(song.id)}`;
+        const stats = getOfflineBreakdown();
+        if (!state.offlineSongs[mapKey] && isCapExceeded(stats.totalBytes)) {
+          hitCap = true;
+          break;
+        }
+        let sizeBytes = state.offlineSongs[mapKey]?.sizeBytes || 0;
+        const existing = await cache.match(cacheUrl);
         if (!existing) {
-          const res = await fetch(songStreamUrl(song.id));
+          const res = await fetch(offlineSongStreamUrl(song.id));
           if (res.ok) {
-            await cache.put(key, res);
+            const blob = await res.blob();
+            sizeBytes = blob.size;
+            if (isCapExceeded(stats.totalBytes, sizeBytes)) {
+              hitCap = true;
+              break;
+            }
+            await cache.put(
+              cacheUrl,
+              new Response(blob, {
+                status: 200,
+                headers: { 'Content-Type': res.headers.get('Content-Type') || 'audio/mpeg' }
+              })
+            );
           }
         }
-        state.offlineSongs[String(song.id)] = {
+        state.offlineSongs[mapKey] = {
+          kind: 'song',
+          cacheUrl,
           id: song.id,
           title: song.title,
           artist: song.artist || '',
           album: song.album || '',
           duration: song.duration || 0,
-          coverArt: song.coverArt || ''
+          coverArt: song.coverArt || '',
+          sizeBytes
         };
         done += 1;
         if (btnEl) btnEl.textContent = `Caching ${done}/${songs.length}...`;
       }
       localStorage.setItem(OFFLINE_SONGS_KEY, JSON.stringify(state.offlineSongs));
-      showToast(`Saved ${done} tracks for offline listening!`);
+      if (hitCap) {
+        showToast(`Saved ${done} track(s) — reached your ${state.settings.offlineCapMB} MB storage cap`);
+      } else {
+        showToast(`Saved ${done} tracks for offline listening!`);
+      }
       if (btnEl) {
         btnEl.disabled = false;
-        btnEl.textContent = '✓ Saved Offline';
+        btnEl.textContent = hitCap ? 'Cap Reached' : '✓ Saved Offline';
       }
     } catch (err) {
       showToast(`Offline cache failed: ${err.message}`);
@@ -1528,13 +1600,104 @@
     }
   }
 
-  async function clearOfflineAudioCache() {
-    if ('caches' in window) {
-      await caches.delete(OFFLINE_AUDIO_CACHE);
+  async function cachePodcastEpisodeOffline(ep, show, btnEl = null) {
+    if (!('caches' in window)) {
+      showToast('Offline caching requires HTTPS');
+      return;
     }
-    state.offlineSongs = {};
-    localStorage.removeItem(OFFLINE_SONGS_KEY);
-    showToast('Offline track cache cleared');
+    const mapKey = `pod:${ep.guid}`;
+    const cacheUrl = `/offline-audio/pod-${encodeURIComponent(ep.audioUrl)}`;
+    const stats = getOfflineBreakdown();
+    if (!state.offlineSongs[mapKey] && isCapExceeded(stats.totalBytes)) {
+      showToast(`Storage cap (${state.settings.offlineCapMB} MB) reached — adjust in Settings`);
+      return;
+    }
+    navigator.storage?.persist?.().catch(() => {});
+    if (btnEl) {
+      btnEl.disabled = true;
+      btnEl.textContent = '...';
+    }
+    try {
+      const cache = await caches.open(OFFLINE_AUDIO_CACHE);
+      const res = await fetch(`/api/radio-proxy?url=${encodeURIComponent(ep.audioUrl)}`);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const blob = await res.blob();
+      if (isCapExceeded(stats.totalBytes, blob.size)) {
+        showToast(`Episode (${formatMB(blob.size)}) exceeds your ${state.settings.offlineCapMB} MB cap`);
+        if (btnEl) {
+          btnEl.disabled = false;
+          btnEl.textContent = '↓';
+        }
+        return;
+      }
+      await cache.put(
+        cacheUrl,
+        new Response(blob, {
+          status: 200,
+          headers: { 'Content-Type': res.headers.get('Content-Type') || 'audio/mpeg' }
+        })
+      );
+      state.offlineSongs[mapKey] = {
+        kind: 'podcast',
+        cacheUrl,
+        guid: ep.guid,
+        title: ep.title,
+        showId: show?.id || '',
+        showTitle: show?.title || 'Podcast',
+        feedUrl: show?.feedUrl || '',
+        audioUrl: ep.audioUrl,
+        artworkUrl: ep.artworkUrl || show?.artworkUrl || '',
+        duration: ep.duration || 0,
+        sizeBytes: blob.size
+      };
+      localStorage.setItem(OFFLINE_SONGS_KEY, JSON.stringify(state.offlineSongs));
+      showToast(`Saved "${ep.title}" (${formatMB(blob.size)}) offline`);
+      if (btnEl) {
+        btnEl.disabled = false;
+        btnEl.textContent = '✓ Off';
+      }
+    } catch (err) {
+      showToast(`Offline download failed: ${err.message}`);
+      if (btnEl) {
+        btnEl.disabled = false;
+        btnEl.textContent = '↓';
+      }
+    }
+  }
+
+  async function removeOfflineItem(mapKey, silent = false) {
+    const item = state.offlineSongs[mapKey];
+    if (!item) return;
+    if ('caches' in window) {
+      try {
+        const cache = await caches.open(OFFLINE_AUDIO_CACHE);
+        if (item.cacheUrl) await cache.delete(item.cacheUrl);
+        if (item.id) await cache.delete(`/offline-audio/${encodeURIComponent(item.id)}`);
+      } catch {
+        // ignore
+      }
+    }
+    delete state.offlineSongs[mapKey];
+    localStorage.setItem(OFFLINE_SONGS_KEY, JSON.stringify(state.offlineSongs));
+    if (!silent) showToast(`Removed "${item.title}" from offline cache`);
+  }
+
+  async function clearOfflineAudioCache(kind = 'all') {
+    if (kind === 'all') {
+      if ('caches' in window) await caches.delete(OFFLINE_AUDIO_CACHE);
+      state.offlineSongs = {};
+      localStorage.removeItem(OFFLINE_SONGS_KEY);
+      showToast('All offline audio cleared');
+      return;
+    }
+    const keys = Object.keys(state.offlineSongs).filter((k) => {
+      const item = state.offlineSongs[k];
+      return kind === 'podcast' ? item?.kind === 'podcast' : item?.kind !== 'podcast';
+    });
+    for (const k of keys) {
+      await removeOfflineItem(k, true);
+    }
+    showToast(`Cleared ${keys.length} cached ${kind === 'podcast' ? 'podcast episode(s)' : 'music track(s)'}`);
   }
 
   // --- Shared UI Builders ---
@@ -2365,6 +2528,62 @@
         </div>
 
         <div class="settings-card">
+          <h3>Offline &amp; Storage (This Device)</h3>
+          <div class="storage-meter-wrap">
+            <div class="storage-bar-track">
+              <div id="storage-bar-music" class="storage-bar-music" style="width:0%"></div>
+              <div id="storage-bar-pod" class="storage-bar-pod" style="width:0%"></div>
+            </div>
+            <div class="storage-stats-row">
+              <span id="storage-summary-text">Calculating...</span>
+              <span id="storage-quota-text"></span>
+            </div>
+          </div>
+          <div class="settings-row">
+            <div>
+              <div class="settings-label">Storage Cap (Per Device)</div>
+              <div class="settings-desc">Set tighter on iPhone, larger on Mac</div>
+            </div>
+            <select id="setting-offline-cap" class="settings-select">
+              <option value="250"${Number(s.offlineCapMB) === 250 ? ' selected' : ''}>250 MB</option>
+              <option value="500"${Number(s.offlineCapMB ?? 500) === 500 ? ' selected' : ''}>500 MB</option>
+              <option value="1024"${Number(s.offlineCapMB) === 1024 ? ' selected' : ''}>1 GB</option>
+              <option value="2048"${Number(s.offlineCapMB) === 2048 ? ' selected' : ''}>2 GB</option>
+              <option value="5120"${Number(s.offlineCapMB) === 5120 ? ' selected' : ''}>5 GB</option>
+              <option value="0"${Number(s.offlineCapMB) === 0 ? ' selected' : ''}>Unlimited</option>
+            </select>
+          </div>
+          <div class="settings-row">
+            <div>
+              <div class="settings-label">Offline Music Quality</div>
+              <div class="settings-desc">Save space offline while streaming FLAC on Wi-Fi</div>
+            </div>
+            <select id="setting-offline-br" class="settings-select">
+              <option value="128"${String(s.offlineBitRate) === '128' ? ' selected' : ''}>128 kbps MP3 (Compact)</option>
+              <option value="192"${String(s.offlineBitRate ?? '192') === '192' ? ' selected' : ''}>192 kbps MP3 (Balanced)</option>
+              <option value="0"${String(s.offlineBitRate) === '0' ? ' selected' : ''}>Original (Lossless)</option>
+            </select>
+          </div>
+          <div class="settings-row">
+            <div>
+              <div class="settings-label">Auto-Delete Played Podcasts</div>
+              <div class="settings-desc">Free space automatically when a cached episode finishes</div>
+            </div>
+            <select id="setting-autodel-pod" class="settings-select">
+              <option value="true"${s.autoDeletePlayedPods !== false ? ' selected' : ''}>On</option>
+              <option value="false"${s.autoDeletePlayedPods === false ? ' selected' : ''}>Off</option>
+            </select>
+          </div>
+          <div class="settings-actions">
+            <button id="settings-play-offline" class="btn-primary" style="padding:7px 13px;font-size:12px">Play Offline Music</button>
+            <button id="settings-clear-pods" class="btn-ghost-sm">Clear Podcasts</button>
+            <button id="settings-clear-music" class="btn-ghost-sm">Clear Music</button>
+            <button id="settings-clear-offline" class="btn-ghost-sm">Clear All</button>
+          </div>
+          <div id="cached-items-wrap"></div>
+        </div>
+
+        <div class="settings-card">
           <h3>Interface &amp; Data</h3>
           <div class="settings-row">
             <div>
@@ -2375,16 +2594,6 @@
               <option value="true"${s.showQuickPicks ? ' selected' : ''}>Shown</option>
               <option value="false"${!s.showQuickPicks ? ' selected' : ''}>Hidden</option>
             </select>
-          </div>
-          <div class="settings-row">
-            <div>
-              <div class="settings-label">Offline / Flight Mode Cache</div>
-              <div class="settings-desc">${Object.keys(state.offlineSongs).length} tracks cached for offline playback</div>
-            </div>
-            <div style="display:flex;gap:6px">
-              <button id="settings-play-offline" class="btn-ghost-sm">Play</button>
-              <button id="settings-clear-offline" class="btn-ghost-sm">Clear</button>
-            </div>
           </div>
           <div class="settings-row">
             <div>
@@ -2539,18 +2748,96 @@
       showToast('Home layout updated');
     });
 
+    // Populate Offline Storage meter + cached items list
+    const stats = getOfflineBreakdown();
+    const capMB = Number(state.settings?.offlineCapMB ?? 500);
+    const capBytes = capMB > 0 ? capMB * 1024 * 1024 : 0;
+    const summaryEl = $('storage-summary-text');
+    const quotaEl = $('storage-quota-text');
+    if (summaryEl) {
+      summaryEl.textContent = `Music: ${stats.songCount} (${formatMB(stats.songBytes)}) • Podcasts: ${stats.podCount} (${formatMB(stats.podBytes)})`;
+    }
+    if (capBytes > 0) {
+      const mPct = Math.min(100, (stats.songBytes / capBytes) * 100);
+      const pPct = Math.min(100 - mPct, (stats.podBytes / capBytes) * 100);
+      const nearCap = stats.totalBytes / capBytes >= 0.85;
+      $('storage-bar-music').style.width = `${mPct.toFixed(1)}%`;
+      $('storage-bar-pod').style.width = `${pPct.toFixed(1)}%`;
+      $('storage-bar-music').classList.toggle('storage-bar-warn', nearCap);
+      if (quotaEl) quotaEl.textContent = `${formatMB(stats.totalBytes)} / ${capMB >= 1024 ? `${(capMB / 1024).toFixed(0)} GB` : `${capMB} MB`} cap`;
+    } else if (quotaEl) {
+      quotaEl.textContent = `${formatMB(stats.totalBytes)} used (Unlimited)`;
+    }
+    if (navigator.storage?.estimate) {
+      navigator.storage.estimate().then((est) => {
+        if (est?.quota && quotaEl) {
+          const avail = formatMB(Math.max(0, est.quota - (est.usage || 0)));
+          quotaEl.textContent += ` • ${avail} free on device`;
+        }
+      }).catch(() => {});
+    }
+
+    const cachedEntries = Object.entries(state.offlineSongs || {});
+    const cachedWrap = $('cached-items-wrap');
+    if (cachedWrap && cachedEntries.length) {
+      cachedWrap.innerHTML = `<div class="cached-items-list"></div>`;
+      const cl = cachedWrap.querySelector('.cached-items-list');
+      cachedEntries.forEach(([key, item]) => {
+        const row = document.createElement('div');
+        row.className = 'cached-item-row';
+        row.innerHTML = `
+          <div class="cached-item-info">
+            <div class="cached-item-title">${item.kind === 'podcast' ? '🎙 ' : '♪ '}${escapeHtml(item.title)}</div>
+            <div class="cached-item-sub">${escapeHtml(item.kind === 'podcast' ? item.showTitle : item.artist)} • ${formatMB(item.sizeBytes)}</div>
+          </div>
+          <button type="button" class="btn-ghost-sm cached-del-btn" title="Remove">✕</button>
+        `;
+        row.querySelector('.cached-del-btn').addEventListener('click', async () => {
+          await removeOfflineItem(key);
+          renderSettings();
+        });
+        cl.appendChild(row);
+      });
+    }
+
+    $('setting-offline-cap').addEventListener('change', (e) => {
+      saveSettings({ offlineCapMB: Number(e.target.value) });
+      showToast('Device storage cap updated');
+      renderSettings();
+    });
+
+    $('setting-offline-br').addEventListener('change', (e) => {
+      saveSettings({ offlineBitRate: e.target.value });
+      showToast('Offline music quality updated');
+    });
+
+    $('setting-autodel-pod').addEventListener('change', (e) => {
+      saveSettings({ autoDeletePlayedPods: e.target.value === 'true' });
+      showToast('Auto-delete played podcasts updated');
+    });
+
     $('settings-play-offline').addEventListener('click', () => {
-      const songs = Object.values(state.offlineSongs);
+      const songs = Object.values(state.offlineSongs).filter((x) => x && x.kind !== 'podcast');
       if (!songs.length) {
-        showToast('No tracks cached yet — tap "Save Offline" on Favorites or a Playlist');
+        showToast('No offline music cached yet — tap "Save Offline" on Favorites or a Playlist');
         return;
       }
       playSongList(songs, 0);
       showToast(`Playing ${songs.length} offline tracks`);
     });
 
+    $('settings-clear-pods').addEventListener('click', async () => {
+      await clearOfflineAudioCache('podcast');
+      renderSettings();
+    });
+
+    $('settings-clear-music').addEventListener('click', async () => {
+      await clearOfflineAudioCache('song');
+      renderSettings();
+    });
+
     $('settings-clear-offline').addEventListener('click', async () => {
-      await clearOfflineAudioCache();
+      await clearOfflineAudioCache('all');
       renderSettings();
     });
 
@@ -3022,6 +3309,11 @@
       completed: Boolean(completed)
     };
     state.podcastProgress[item.guid] = { ...payload, updatedAt: Date.now() };
+    if (completed && state.settings?.autoDeletePlayedPods !== false && state.offlineSongs[`pod:${item.guid}`]) {
+      removeOfflineItem(`pod:${item.guid}`, true).then(() => {
+        showToast('Finished episode removed from offline cache');
+      });
+    }
     try {
       await fetch('/api/podcasts/progress', {
         method: 'POST',
@@ -3223,6 +3515,7 @@
         const dateStr = ep.pubDate ? new Date(ep.pubDate).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' }) : '';
         const durStr = ep.duration ? formatTime(ep.duration) : '';
 
+        const isCached = Boolean(state.offlineSongs[`pod:${ep.guid}`]);
         const row = document.createElement('div');
         row.className = `episode-row${isActive ? ' active' : ''}`;
         row.innerHTML = `
@@ -3232,16 +3525,27 @@
               ${dateStr ? `<span>${escapeHtml(dateStr)}</span>` : ''}
               ${durStr ? `<span>${durStr}</span>` : ''}
               ${prog?.completed ? '<span class="played-pill">Played ✓</span>' : prog?.position > 5 ? `<span class="played-pill">${formatTime(prog.position)} played</span>` : ''}
+              ${isCached ? '<span class="offline-badge">Offline ✓</span>' : ''}
             </div>
             ${ep.description ? `<div class="episode-desc">${escapeHtml(ep.description)}</div>` : ''}
             ${pct > 0 && !prog?.completed ? `<div class="pod-progress-track" style="max-width:260px"><div class="pod-progress-fill" style="width:${pct}%"></div></div>` : ''}
           </div>
           <div class="episode-actions">
             <button type="button" class="btn-primary ep-play-btn" style="padding:7px 14px;font-size:12px">${prog?.position > 5 && !prog?.completed ? 'Resume' : 'Play'}</button>
+            <button type="button" class="copy-btn ep-offline-btn" title="${isCached ? 'Saved offline (click to remove)' : 'Save episode offline'}">${isCached ? '✓ Off' : '↓'}</button>
             <button type="button" class="copy-btn ep-played-btn" title="Toggle Played">${prog?.completed ? 'Unplayed' : '✓'}</button>
           </div>
         `;
         row.querySelector('.ep-play-btn').addEventListener('click', () => playPodcastEpisode(ep, show));
+        row.querySelector('.ep-offline-btn').addEventListener('click', async (e) => {
+          if (state.offlineSongs[`pod:${ep.guid}`]) {
+            await removeOfflineItem(`pod:${ep.guid}`);
+            renderPodcastShow(showId);
+          } else {
+            await cachePodcastEpisodeOffline(ep, show, e.currentTarget);
+            renderPodcastShow(showId);
+          }
+        });
         row.querySelector('.ep-played-btn').addEventListener('click', async () => {
           const nextDone = !prog?.completed;
           await fetch('/api/podcasts/progress', {
