@@ -1759,3 +1759,55 @@ svg {
   border-color: rgba(230, 57, 70, 0.35);
   color: #ffb3ba;
 }
+
+/* Structured Radio Directory Filters & Genre Chips */
+.radio-dir-filters {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1fr;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+@media (max-width: 560px) {
+  .radio-dir-filters {
+    grid-template-columns: 1fr 1fr;
+  }
+  .radio-dir-filters select:last-child {
+    grid-column: span 2;
+  }
+}
+
+.radio-filter-input {
+  background: #1e1e1e;
+  color: #fff;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 8px;
+  padding: 7px 10px;
+  font-size: 13px;
+  min-width: 0;
+}
+
+.radio-genre-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+
+.genre-chip {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text-secondary);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 999px;
+  padding: 4px 11px;
+  font-size: 12px;
+  font-weight: 600;
+  transition: background 0.15s, color 0.15s, border-color 0.15s;
+}
+
+.genre-chip:hover,
+.genre-chip.active {
+  background: rgba(29, 185, 84, 0.2);
+  color: #1ed760;
+  border-color: rgba(29, 185, 84, 0.5);
+}

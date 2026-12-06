@@ -371,36 +371,48 @@ function fetchJson(targetUrl, timeoutMs = 6000) {
   });
 }
 
-async function searchRadioBrowser(query) {
-  const q = String(query || '').trim();
-  if (!q) return [];
+async function searchRadioBrowser({ q = '', tag = '', state = '', countrycode = '' } = {}) {
+  const query = String(q || '').trim();
+  const genre = String(tag || '').trim().toLowerCase();
+  const stateVal = String(state || '').trim();
+  const cc = String(countrycode || '').trim().toUpperCase();
+
+  if (!query && !genre && !stateVal && !cc) return [];
+
   const hosts = [
     'https://de1.api.radio-browser.info',
     'https://fi1.api.radio-browser.info',
     'https://nl1.api.radio-browser.info'
   ];
+
   const params = new URLSearchParams({
-    name: q,
-    limit: '25',
+    limit: '40',
     hidebroken: 'true',
     order: 'clickcount',
     reverse: 'true'
   });
+  if (query) params.set('name', query);
+  if (genre) params.set('tag', genre);
+  if (stateVal) params.set('state', stateVal);
+  if (cc) params.set('countrycode', cc);
 
-  // Also allow searching by tag or country if name returns few results
   let lastErr = null;
   for (const host of hosts) {
     try {
       const byName = await fetchJson(`${host}/json/stations/search?${params.toString()}`);
       let combined = Array.isArray(byName) ? byName : [];
-      if (combined.length < 8) {
+
+      // If user typed a city or genre into the main box without picking a genre filter, also try tag search
+      if (query && !genre && combined.length < 10) {
         const tagParams = new URLSearchParams({
-          tag: q.toLowerCase(),
-          limit: '15',
+          tag: query.toLowerCase(),
+          limit: '25',
           hidebroken: 'true',
           order: 'clickcount',
           reverse: 'true'
         });
+        if (stateVal) tagParams.set('state', stateVal);
+        if (cc) tagParams.set('countrycode', cc);
         const byTag = await fetchJson(`${host}/json/stations/search?${tagParams.toString()}`).catch(() => []);
         if (Array.isArray(byTag)) {
           const seen = new Set(combined.map((s) => s.stationuuid));
@@ -412,6 +424,7 @@ async function searchRadioBrowser(query) {
           }
         }
       }
+
       const ALLOWED_CODECS = new Set(['MP3', 'AAC', 'AAC+']);
       return combined
         .filter((s) => {
@@ -424,15 +437,12 @@ async function searchRadioBrowser(query) {
           const isHlsFlag = Boolean(s.hls);
           const isM3u8Url = /\.m3u8(\?|$)/i.test(url);
 
-          // Only allow HLS if the URL is an actual .m3u8 playlist
           if (isHlsFlag && !isM3u8Url) return false;
-          // Only allow universally browser-playable codecs (MP3, AAC, AAC+) or valid .m3u8 HLS
           if (!isM3u8Url && !ALLOWED_CODECS.has(codec)) return false;
           if (!isM3u8Url && Number(s.bitrate || 0) < 32) return false;
           return true;
         })
         .sort((a, b) => {
-          // Prefer HTTPS + MP3/AAC streams
           const score = (x) => {
             const u = String(x.url_resolved || x.url || '');
             let pts = 0;
@@ -444,13 +454,14 @@ async function searchRadioBrowser(query) {
           };
           return score(b) - score(a);
         })
-        .slice(0, 25)
+        .slice(0, 30)
         .map((s) => ({
           id: s.stationuuid,
           name: (s.name || '').trim(),
           streamUrl: (s.url_resolved || s.url || '').trim(),
           homepageUrl: (s.homepage || '').trim(),
-          country: s.country || s.countrycode || '',
+          state: (s.state || '').trim(),
+          country: s.countrycode || s.country || '',
           tags: (s.tags || '').split(',').filter(Boolean).slice(0, 3).join(', '),
           codec: s.codec || (s.hls ? 'HLS' : ''),
           bitrate: s.bitrate || 0,
@@ -653,11 +664,14 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, meta);
   }
 
-  // Search Radio Browser directory
+  // Search Radio Browser directory (supports q/call sign/city, tag/genre, state, countrycode)
   if (pathname === '/api/radio-search' && req.method === 'GET') {
     const q = urlObj.searchParams.get('q') || '';
+    const tag = urlObj.searchParams.get('tag') || '';
+    const state = urlObj.searchParams.get('state') || '';
+    const countrycode = urlObj.searchParams.get('countrycode') || '';
     try {
-      const stations = await searchRadioBrowser(q);
+      const stations = await searchRadioBrowser({ q, tag, state, countrycode });
       return sendJson(res, 200, { stations });
     } catch (err) {
       return sendJson(res, 502, { error: 'Could not reach Radio Browser directory', detail: err.message });

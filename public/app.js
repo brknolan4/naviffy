@@ -1333,26 +1333,42 @@
 
   async function runRadioDirectorySearch() {
     const q = $('radio-dir-input').value.trim();
+    const tag = $('radio-dir-genre').value.trim();
+    const stateVal = $('radio-dir-state').value.trim();
+    const countrycode = $('radio-dir-country').value.trim();
     const out = $('radio-dir-results');
-    if (!q) {
-      out.innerHTML = '<div class="radio-dir-empty">Type a station name, genre, or city to search.</div>';
+
+    // Sync active genre chip highlight
+    document.querySelectorAll('#radio-genre-chips .genre-chip').forEach((chip) => {
+      chip.classList.toggle('active', Boolean(tag) && chip.dataset.genre === tag);
+    });
+
+    if (!q && !tag && !stateVal) {
+      out.innerHTML = '<div class="radio-dir-empty">Enter a call sign, city, or state—or pick a genre above.</div>';
       return;
     }
     out.innerHTML = '<div class="radio-dir-empty">Searching Radio Browser...</div>';
     try {
-      const res = await fetch(`/api/radio-search?q=${encodeURIComponent(q)}`);
+      const params = new URLSearchParams();
+      if (q) params.set('q', q);
+      if (tag) params.set('tag', tag);
+      if (stateVal) params.set('state', stateVal);
+      if (countrycode) params.set('countrycode', countrycode);
+
+      const res = await fetch(`/api/radio-search?${params.toString()}`);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
       const stations = data.stations || [];
       if (!stations.length) {
-        out.innerHTML = '<div class="radio-dir-empty">No matching stations found. Try another keyword or use Manual URL.</div>';
+        out.innerHTML = '<div class="radio-dir-empty">No playable stations matched. Try clearing State/Country, another keyword, or Manual URL.</div>';
         return;
       }
       out.innerHTML = '';
       stations.forEach((st) => {
         const item = document.createElement('div');
         item.className = 'radio-dir-item';
-        const metaParts = [st.country, st.tags, st.codec && st.bitrate ? `${st.codec} ${st.bitrate}k` : st.codec].filter(Boolean);
+        const loc = [st.state, st.country].filter(Boolean).join(', ');
+        const metaParts = [loc, st.tags, st.codec && st.bitrate ? `${st.codec} ${st.bitrate}k` : st.codec].filter(Boolean);
         item.innerHTML = `
           <div class="radio-dir-info">
             <div class="radio-dir-name">${escapeHtml(st.name)}</div>
@@ -1408,6 +1424,25 @@
       e.preventDefault();
       runRadioDirectorySearch();
     }
+  });
+  $('radio-dir-state').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      runRadioDirectorySearch();
+    }
+  });
+  $('radio-dir-genre').addEventListener('change', runRadioDirectorySearch);
+  $('radio-dir-country').addEventListener('change', () => {
+    if ($('radio-dir-input').value.trim() || $('radio-dir-genre').value || $('radio-dir-state').value.trim()) {
+      runRadioDirectorySearch();
+    }
+  });
+  document.querySelectorAll('#radio-genre-chips .genre-chip').forEach((chip) => {
+    chip.addEventListener('click', () => {
+      const nextGenre = $('radio-dir-genre').value === chip.dataset.genre ? '' : chip.dataset.genre;
+      $('radio-dir-genre').value = nextGenre;
+      runRadioDirectorySearch();
+    });
   });
 
   $('radio-modal-close').addEventListener('click', () => $('radio-modal').classList.add('hidden'));

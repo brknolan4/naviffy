@@ -256,11 +256,53 @@
 
       <div id="radio-search-pane">
         <div class="radio-dir-search-row">
-          <input type="search" id="radio-dir-input" placeholder="Search stations, genres, or cities (e.g. Classic Rock, Jazz, WBUR)..." />
+          <input type="search" id="radio-dir-input" placeholder="Call sign, station name, or city (e.g. WZLX, Portland)..." />
           <button type="button" id="radio-dir-btn" class="btn-primary" style="padding:10px 16px;white-space:nowrap">Search</button>
         </div>
+        <div class="radio-dir-filters">
+          <select id="radio-dir-genre" class="settings-select">
+            <option value="">Any Genre</option>
+            <option value="classic rock">Classic Rock</option>
+            <option value="rock">Rock</option>
+            <option value="alternative">Alternative</option>
+            <option value="country">Country</option>
+            <option value="pop">Pop</option>
+            <option value="80s">80s</option>
+            <option value="90s">90s</option>
+            <option value="jazz">Jazz</option>
+            <option value="blues">Blues</option>
+            <option value="news">News / Talk</option>
+            <option value="classical">Classical</option>
+            <option value="hiphop">Hip-Hop</option>
+            <option value="electronic">Electronic</option>
+            <option value="oldies">Oldies</option>
+            <option value="indie">Indie</option>
+          </select>
+          <input type="text" id="radio-dir-state" class="radio-filter-input" placeholder="State (e.g. Maine)" />
+          <select id="radio-dir-country" class="settings-select">
+            <option value="">Any Country</option>
+            <option value="US" selected>United States (US)</option>
+            <option value="CA">Canada (CA)</option>
+            <option value="GB">United Kingdom (GB)</option>
+            <option value="VN">Vietnam (VN)</option>
+            <option value="AU">Australia (AU)</option>
+            <option value="DE">Germany (DE)</option>
+            <option value="FR">France (FR)</option>
+            <option value="JP">Japan (JP)</option>
+          </select>
+        </div>
+        <div class="radio-genre-chips" id="radio-genre-chips">
+          <button type="button" class="genre-chip" data-genre="classic rock">Classic Rock</button>
+          <button type="button" class="genre-chip" data-genre="rock">Rock</button>
+          <button type="button" class="genre-chip" data-genre="country">Country</button>
+          <button type="button" class="genre-chip" data-genre="pop">Pop</button>
+          <button type="button" class="genre-chip" data-genre="80s">80s</button>
+          <button type="button" class="genre-chip" data-genre="jazz">Jazz</button>
+          <button type="button" class="genre-chip" data-genre="blues">Blues</button>
+          <button type="button" class="genre-chip" data-genre="news">News</button>
+        </div>
         <div id="radio-dir-results" class="radio-dir-list">
-          <div class="radio-dir-empty">Search thousands of live stations via Radio Browser and add them in 1 tap.</div>
+          <div class="radio-dir-empty">Search by call sign, city, state, or tap a genre chip above.</div>
         </div>
       </div>
 
