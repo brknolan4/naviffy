@@ -60,6 +60,31 @@ function extractStreamUrlFromPlaylist(text) {
   return null;
 }
 
+function rewriteHlsPlaylist(body, baseUrl) {
+  const base = new URL(baseUrl);
+  const proxyWrap = (rawRef) => {
+    try {
+      const abs = new URL(rawRef.trim(), base).toString();
+      return `/api/radio-proxy?url=${encodeURIComponent(abs)}`;
+    } catch {
+      return rawRef;
+    }
+  };
+
+  return String(body || '')
+    .split(/\r?\n/)
+    .map((line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return line;
+      if (trimmed.startsWith('#')) {
+        // Rewrite URI="..." attributes inside HLS tags (e.g. #EXT-X-KEY, #EXT-X-MAP)
+        return line.replace(/URI="([^"]+)"/gi, (_, uri) => `URI="${proxyWrap(uri)}"`);
+      }
+      return proxyWrap(trimmed);
+    })
+    .join('\n');
+}
+
 function proxyRequest(targetUrl, req, res, redirectsLeft = 5, isRadio = false) {
   let parsed;
   try {
@@ -96,38 +121,52 @@ function proxyRequest(targetUrl, req, res, redirectsLeft = 5, isRadio = false) {
       }
 
       const contentType = String(upstreamRes.headers['content-type'] || '').toLowerCase();
+      const isHlsManifest =
+        isRadio &&
+        (/\.m3u8(\?|$)/i.test(targetUrl) ||
+          contentType.includes('vnd.apple.mpegurl') ||
+          contentType.includes('x-mpegurl') ||
+          contentType.includes('audio/mpegurl'));
+
       const looksLikePlaylist =
         isRadio &&
         redirectsLeft > 0 &&
         (/\.(pls|m3u)(\?|$)/i.test(targetUrl) ||
           contentType.includes('scpls') ||
-          contentType.includes('audio/x-mpegurl') ||
-          contentType.includes('audio/mpegurl') ||
           contentType.includes('application/pls'));
 
-      if (looksLikePlaylist && !/\.m3u8(\?|$)/i.test(targetUrl)) {
+      if (isHlsManifest || looksLikePlaylist) {
         let body = '';
         upstreamRes.on('data', (chunk) => {
           body += chunk.toString('utf8');
-          if (body.length > 64 * 1024) upstreamReq.destroy();
+          if (body.length > 256 * 1024) upstreamReq.destroy();
         });
         upstreamRes.on('end', () => {
-          // Only unwrap if it's NOT an HLS manifest (#EXT-X-)
-          if (!/#EXT-X-/i.test(body)) {
-            const innerUrl = extractStreamUrlFromPlaylist(body);
-            if (innerUrl && innerUrl !== targetUrl) {
-              return proxyRequest(innerUrl, req, res, redirectsLeft - 1, true);
-            }
+          // If it's an HLS playlist (#EXT-X- or #EXTM3U with .m3u8), rewrite URLs through our proxy so CORS never blocks playback
+          if (/#EXT-X-/i.test(body) || (/\.m3u8(\?|$)/i.test(targetUrl) && /#EXTM3U/i.test(body))) {
+            const rewritten = rewriteHlsPlaylist(body, targetUrl);
+            res.writeHead(upstreamRes.statusCode || 200, {
+              'Content-Type': 'application/vnd.apple.mpegurl',
+              'Cache-Control': 'no-cache, no-store',
+              'Access-Control-Allow-Origin': '*'
+            });
+            return res.end(rewritten);
+          }
+          // Otherwise, unwrap simple .pls / .m3u wrappers
+          const innerUrl = extractStreamUrlFromPlaylist(body);
+          if (innerUrl && innerUrl !== targetUrl && redirectsLeft > 0) {
+            return proxyRequest(innerUrl, req, res, redirectsLeft - 1, true);
           }
           res.writeHead(upstreamRes.statusCode || 200, {
-            'Content-Type': upstreamRes.headers['content-type'] || 'application/octet-stream'
+            'Content-Type': upstreamRes.headers['content-type'] || 'application/octet-stream',
+            'Access-Control-Allow-Origin': '*'
           });
           res.end(body);
         });
         return;
       }
 
-      const outHeaders = {};
+      const outHeaders = isRadio ? { 'Access-Control-Allow-Origin': '*' } : {};
       const passthrough = [
         'content-type',
         'content-length',

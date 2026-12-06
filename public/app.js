@@ -609,12 +609,14 @@
   }
 
   function startHlsPlayback(rawUrl, station) {
+    // Route HLS manifests & segments through Pi proxy so CORS-restricted stations (e.g. Amperwave, iHeart) play cleanly
+    const proxiedUrl = `/api/radio-proxy?url=${encodeURIComponent(rawUrl)}`;
     if (audio.canPlayType('application/vnd.apple.mpegurl')) {
-      audio.src = rawUrl;
+      audio.src = proxiedUrl;
       audio.play().catch((err) => showToast(`Stream error: ${err.message}`));
     } else if (window.Hls && window.Hls.isSupported()) {
       state.hls = new window.Hls();
-      state.hls.loadSource(rawUrl);
+      state.hls.loadSource(proxiedUrl);
       state.hls.attachMedia(audio);
       state.hls.on(window.Hls.Events.MANIFEST_PARSED, () => {
         audio.play().catch((err) => showToast(`Stream error: ${err.message}`));
