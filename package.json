@@ -1,5 +1,5 @@
 {
-  "name": "navify",
+  "name": "naviffy",
   "version": "1.0.0",
   "description": "Zero-dependency dark-mode PWA player for Navidrome music and live radio stations",
   "main": "server.js",

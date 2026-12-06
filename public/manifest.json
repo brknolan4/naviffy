@@ -1,6 +1,6 @@
 {
-  "name": "Navify — Music & Radio",
-  "short_name": "Navify",
+  "name": "Naviffy — Music & Radio",
+  "short_name": "Naviffy",
   "description": "Modern dark-mode music and live radio player for Navidrome",
   "start_url": "/",
   "display": "standalone",

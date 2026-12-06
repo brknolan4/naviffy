@@ -1,13 +1,21 @@
 (() => {
-  const STORAGE_KEY = 'navify_auth_v1';
-  const SETTINGS_KEY = 'navify_settings_v1';
-  const PINNED_RADIOS_KEY = 'navify_pinned_radios_v1';
-  const RECENT_RADIOS_KEY = 'navify_recent_radios_v1';
-  const RADIO_HISTORY_KEY = 'navify_radio_history_v1';
-  const STATION_PREFS_KEY = 'navify_station_prefs_v1';
-  const EQ_KEY = 'navify_eq_v1';
-  const OFFLINE_SONGS_KEY = 'navify_offline_songs_v1';
-  const OFFLINE_AUDIO_CACHE = 'navify-offline-audio-v1';
+  const STORAGE_KEY = 'naviffy_auth_v1';
+  const SETTINGS_KEY = 'naviffy_settings_v1';
+  const PINNED_RADIOS_KEY = 'naviffy_pinned_radios_v1';
+  const RECENT_RADIOS_KEY = 'naviffy_recent_radios_v1';
+  const RADIO_HISTORY_KEY = 'naviffy_radio_history_v1';
+  const STATION_PREFS_KEY = 'naviffy_station_prefs_v1';
+  const EQ_KEY = 'naviffy_eq_v1';
+  const OFFLINE_SONGS_KEY = 'naviffy_offline_songs_v1';
+  const OFFLINE_AUDIO_CACHE = 'naviffy-offline-audio-v1';
+
+  // One-time seamless migration from legacy single-f localStorage keys
+  ['auth_v1', 'settings_v1', 'pinned_radios_v1', 'recent_radios_v1', 'radio_history_v1', 'station_prefs_v1', 'eq_v1', 'offline_songs_v1'].forEach((suffix) => {
+    const oldVal = localStorage.getItem(`navify_${suffix}`);
+    if (oldVal !== null && localStorage.getItem(`naviffy_${suffix}`) === null) {
+      localStorage.setItem(`naviffy_${suffix}`, oldVal);
+    }
+  });
 
   const EQ_FREQS = [60, 230, 910, 3600, 14000];
   const EQ_PRESETS = {
@@ -266,7 +274,7 @@
       t: state.auth.token,
       s: state.auth.salt,
       v: '1.16.1',
-      c: 'Navify',
+      c: 'Naviffy',
       f: 'json'
     });
     if (state.auth.serverUrl) {
@@ -726,7 +734,7 @@
           const res = await r.json();
           if (!r.ok || !res.queued) throw new Error(res.error || 'Download failed');
           btn.textContent = 'Downloading ✓';
-          showToast(`Downloading ${item.shortName} — Navify will auto-sync!`);
+          showToast(`Downloading ${item.shortName} — Naviffy will auto-sync!`);
         } catch (err) {
           btn.disabled = false;
           btn.textContent = 'Download';
@@ -2237,10 +2245,10 @@
           </div>
           <div class="settings-row">
             <div>
-              <div class="settings-label">Navify</div>
+              <div class="settings-label">Naviffy</div>
               <div class="settings-desc">Open-source PWA for Navidrome</div>
             </div>
-            <a href="https://github.com/brknolan4/navify" target="_blank" rel="noopener" class="btn-ghost-sm">GitHub ↗</a>
+            <a href="https://github.com/brknolan4/naviffy" target="_blank" rel="noopener" class="btn-ghost-sm">GitHub ↗</a>
           </div>
         </div>
       </div>

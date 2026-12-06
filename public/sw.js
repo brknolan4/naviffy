@@ -1,5 +1,5 @@
-const SHELL_CACHE = 'navify-shell-v1';
-const AUDIO_CACHE = 'navify-offline-audio-v1';
+const SHELL_CACHE = 'naviffy-shell-v1';
+const AUDIO_CACHE = 'naviffy-offline-audio-v1';
 const SHELL_FILES = ['/', '/index.html', '/styles.css', '/app.js', '/icon.svg', '/manifest.json'];
 
 self.addEventListener('install', (event) => {

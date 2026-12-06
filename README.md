@@ -1,8 +1,8 @@
-# Navify
+# Naviffy
 
 A lightweight, zero-dependency Progressive Web App (PWA) for **Navidrome** (and Subsonic-compatible music servers) with a modern dark-mode interface for your self-hosted music library and live internet radio stations.
 
-![Navify Home](docs/home-preview.png)
+![Naviffy Home](docs/home-preview.png)
 
 Designed to run effortlessly on a **Raspberry Pi**, home server, or local machine via Docker or Node.js, and install cleanly on **iPhone, Android, macOS, and desktop browsers**.
 
@@ -36,7 +36,7 @@ Choose **either** Docker (recommended) **or** a direct Node.js install:
 - No `npm install` or build step required — zero external packages.
 
 ### Upstream Server
-- A running **Navidrome** instance (or any Subsonic API `1.16.1`-compatible server) reachable from the Navify host.
+- A running **Navidrome** instance (or any Subsonic API `1.16.1`-compatible server) reachable from the Naviffy host.
 
 ---
 
@@ -45,8 +45,8 @@ Choose **either** Docker (recommended) **or** a direct Node.js install:
 ### 1. Run with Docker Compose (Recommended)
 
 ```bash
-git clone https://github.com/brknolan4/navify.git
-cd navify
+git clone https://github.com/brknolan4/naviffy.git
+cd naviffy
 ```
 
 Set your Navidrome server URL via a `.env` file (or edit `docker-compose.yml`):
@@ -55,7 +55,7 @@ Set your Navidrome server URL via a `.env` file (or edit `docker-compose.yml`):
 echo "NAVIDROME_URL=http://192.168.1.50:4533" > .env
 ```
 
-> If Navify and Navidrome share a Docker network, you can use `http://navidrome:4533`. You can also leave `NAVIDROME_URL` blank and enter the server URL on the login screen.
+> If Naviffy and Navidrome share a Docker network, you can use `http://navidrome:4533`. You can also leave `NAVIDROME_URL` blank and enter the server URL on the login screen.
 
 Build and start the container:
 
@@ -68,8 +68,8 @@ Open **`http://<your-server-ip>:3005`** in your browser and sign in with your Na
 ### 2. Run Directly with Node.js
 
 ```bash
-git clone https://github.com/brknolan4/navify.git
-cd navify
+git clone https://github.com/brknolan4/naviffy.git
+cd naviffy
 NAVIDROME_URL=http://192.168.1.50:4533 PORT=3000 npm start
 ```
 
@@ -92,7 +92,7 @@ Open **`http://localhost:3000`**.
 ### iPhone / iPad (Safari)
 1. Open **`http://<your-server-ip>:3005`** in **Safari**.
 2. Tap the **Share** button → **Add to Home Screen**.
-3. Launch **Navify** directly from your Home Screen like a native app.
+3. Launch **Naviffy** directly from your Home Screen like a native app.
 
 ### Desktop (Chrome / Edge)
 1. Open **`http://<your-server-ip>:3005`**.
@@ -103,7 +103,7 @@ Open **`http://localhost:3000`**.
 ## Project Structure
 
 ```text
-navify/
+naviffy/
 ├── Dockerfile           # Lightweight node:22-alpine image
 ├── docker-compose.yml   # Single-container deployment (port 3005 -> 3000)
 ├── package.json         # App metadata & start script (zero dependencies)

@@ -107,7 +107,7 @@ function proxyRequest(targetUrl, req, res, redirectsLeft = 5, isRadio = false) {
   const headers = {
     'User-Agent': isRadio
       ? 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
-      : 'Navify/1.0',
+      : 'Naviffy/1.0',
     Accept: '*/*'
   };
   if (req.headers.range) headers['Range'] = req.headers.range;
@@ -242,7 +242,7 @@ function fetchRadioMetadata(targetUrl, redirectsLeft = 5) {
       {
         method: 'GET',
         headers: {
-          'User-Agent': 'Navify/1.0',
+          'User-Agent': 'Naviffy/1.0',
           'Icy-MetaData': '1'
         }
       },
@@ -346,7 +346,7 @@ function fetchJson(targetUrl, timeoutMs = 6000) {
       {
         method: 'GET',
         headers: {
-          'User-Agent': 'Navify/1.0 (+https://github.com/brknolan4/navify)',
+          'User-Agent': 'Naviffy/1.0 (+https://github.com/brknolan4/naviffy)',
           Accept: 'application/json'
         }
       },
@@ -1027,7 +1027,7 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, '0.0.0.0', () => {
-  console.log(`Navify listening on http://0.0.0.0:${PORT}`);
+  console.log(`Naviffy listening on http://0.0.0.0:${PORT}`);
   if (DEFAULT_NAVIDROME_URL) {
     console.log(`Default Navidrome upstream: ${DEFAULT_NAVIDROME_URL}`);
   }

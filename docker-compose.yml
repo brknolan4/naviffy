@@ -1,7 +1,7 @@
 services:
-  navify:
+  naviffy:
     build: .
-    container_name: navify
+    container_name: naviffy
     restart: unless-stopped
     ports:
       - "3005:3000"
