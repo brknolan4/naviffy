@@ -15,7 +15,57 @@ const SLSKD_PASSWORD = process.env.SLSKD_PASSWORD || '';
 const SLSKD_API_KEY = process.env.SLSKD_API_KEY || '';
 const DEFAULT_ABS_URL = (process.env.ABS_URL || '').replace(/\/+$/, '');
 const DEFAULT_ABS_TOKEN = process.env.ABS_TOKEN || '';
+const ALLOW_PRIVATE_PROXY = String(process.env.ALLOW_PRIVATE_PROXY || '').toLowerCase() === 'true';
 const artworkCache = new Map();
+
+function isBlockedExternalHost(hostname) {
+  const h = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h) return true;
+  if (
+    h === 'localhost' ||
+    h === '0.0.0.0' ||
+    h === '::1' ||
+    h === '::' ||
+    h.endsWith('.localhost') ||
+    h === 'metadata.google.internal'
+  ) {
+    return true;
+  }
+  // Link-local / cloud metadata (always blocked)
+  if (/^169\.254\./.test(h) || /^127\./.test(h) || /^fe80:/i.test(h)) {
+    return true;
+  }
+  if (!ALLOW_PRIVATE_PROXY) {
+    if (
+      /^10\./.test(h) ||
+      /^192\.168\./.test(h) ||
+      /^172\.(1[6-9]|2\d|3[0-1])\./.test(h) ||
+      /^(fc|fd)[0-9a-f]{2}:/i.test(h)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function validateExternalUrl(rawUrl) {
+  let parsed;
+  try {
+    parsed = new URL(String(rawUrl || '').trim());
+  } catch {
+    return { ok: false, error: 'Invalid URL' };
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return { ok: false, error: 'Only http and https URLs are allowed' };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, error: 'Credentials in proxy URLs are not allowed' };
+  }
+  if (isBlockedExternalHost(parsed.hostname)) {
+    return { ok: false, error: 'Blocked private or loopback proxy target' };
+  }
+  return { ok: true, parsed };
+}
 const lyricsCache = new Map();
 const podcastFeedCache = new Map();
 
@@ -106,6 +156,12 @@ function proxyRequest(targetUrl, req, res, redirectsLeft = 10, isRadio = false) 
 
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     return sendJson(res, 400, { error: 'Only http and https URLs are allowed' });
+  }
+  if (isRadio) {
+    const check = validateExternalUrl(targetUrl);
+    if (!check.ok) {
+      return sendJson(res, 403, { error: check.error });
+    }
   }
 
   const client = parsed.protocol === 'https:' ? https : http;
@@ -897,12 +953,11 @@ function savePodcastStore(store) {
 
 function fetchText(targetUrl, redirectsLeft = 8, timeoutMs = 10000, maxItems = 80) {
   return new Promise((resolve, reject) => {
-    let parsed;
-    try {
-      parsed = new URL(targetUrl);
-    } catch {
-      return reject(new Error('Invalid URL'));
+    const check = validateExternalUrl(targetUrl);
+    if (!check.ok) {
+      return reject(new Error(check.error));
     }
+    const parsed = check.parsed;
     const client = parsed.protocol === 'https:' ? https : http;
     let settled = false;
     const done = (val, isErr = false) => {
@@ -1254,6 +1309,8 @@ const server = http.createServer(async (req, res) => {
   if (pathname === '/api/radio-proxy' && req.method === 'GET') {
     const streamUrl = urlObj.searchParams.get('url');
     if (!streamUrl) return sendJson(res, 400, { error: 'Missing url parameter' });
+    const check = validateExternalUrl(streamUrl);
+    if (!check.ok) return sendJson(res, 403, { error: check.error });
     return proxyRequest(streamUrl, req, res, 10, true);
   }
 
@@ -1261,6 +1318,8 @@ const server = http.createServer(async (req, res) => {
   if (pathname === '/api/radio-metadata' && req.method === 'GET') {
     const streamUrl = urlObj.searchParams.get('url');
     if (!streamUrl) return sendJson(res, 400, { error: 'Missing url parameter' });
+    const check = validateExternalUrl(streamUrl);
+    if (!check.ok) return sendJson(res, 403, { error: check.error });
     const meta = await fetchRadioMetadata(streamUrl);
     return sendJson(res, 200, meta);
   }
@@ -1283,6 +1342,8 @@ const server = http.createServer(async (req, res) => {
   if (pathname === '/api/radio-probe' && req.method === 'GET') {
     const streamUrl = urlObj.searchParams.get('url');
     if (!streamUrl) return sendJson(res, 400, { error: 'Missing url parameter' });
+    const check = validateExternalUrl(streamUrl);
+    if (!check.ok) return sendJson(res, 403, { error: check.error });
     const info = await probeRadioStream(streamUrl);
     return sendJson(res, 200, info);
   }
@@ -1356,6 +1417,8 @@ const server = http.createServer(async (req, res) => {
   if (pathname === '/api/podcasts/feed' && req.method === 'GET') {
     const feedUrl = urlObj.searchParams.get('url') || '';
     if (!feedUrl) return sendJson(res, 400, { error: 'Missing url parameter' });
+    const check = validateExternalUrl(feedUrl);
+    if (!check.ok) return sendJson(res, 403, { error: check.error });
     try {
       const feed = await getPodcastFeed(feedUrl);
       return sendJson(res, 200, feed);
