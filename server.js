@@ -1476,7 +1476,8 @@ const server = http.createServer(async (req, res) => {
           currentTime: Number(mp.currentTime || 0),
           duration: Number(mp.duration || 0),
           progress: Number(mp.progress || 0),
-          isFinished: Boolean(mp.isFinished)
+          isFinished: Boolean(mp.isFinished),
+          lastUpdate: Number(mp.lastUpdate || 0)
         };
       }
       return sendJson(res, 200, { configured: true, books: allBooks, progress: progMap });

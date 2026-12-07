@@ -278,6 +278,8 @@
     slskPollTimer: null,
     podcasts: [],
     podcastProgress: {},
+    absLibrary: [],
+    absProgress: {},
     podcastSpeed: Number(loadSettings().podcastSpeed || 1),
     lastPodSyncAt: 0,
     stats: loadStats(),
@@ -2017,7 +2019,9 @@
         api('getAlbumList2', { type: 'recent', size: 6 }),
         api('getAlbumList2', { type: 'newest', size: 12 }),
         api('getAlbumList2', { type: 'frequent', size: 12 }),
-        loadRadios()
+        loadRadios(),
+        loadPodcastState(),
+        loadAbsLibrary()
       ]);
 
       const recent = recentRes.albumList2?.album || [];
@@ -2049,21 +2053,31 @@
       liveSlot.className = 'section home-live-wrap hidden';
       vc.appendChild(liveSlot);
 
-      // Continue Listening Podcasts (when enabled & in-progress episodes exist)
+      // Continue Listening (Audiobooks + Podcasts, merged by most recently played)
       if (state.settings.showPodcastsOnHome !== false) {
-        const inProgress = getInProgressPodcasts().slice(0, 3);
-        if (inProgress.length) {
+        const continueItems = getContinueListeningItems().slice(0, 6);
+        if (continueItems.length) {
           const pSec = document.createElement('section');
           pSec.className = 'section';
           pSec.innerHTML = `
             <div class="section-header">
-              <h2>Continue Listening Podcasts</h2>
-              <button class="btn-ghost-sm" id="home-see-podcasts">Podcasts</button>
+              <h2>Continue Listening</h2>
+              <div style="display:flex;gap:8px">
+                <button class="btn-ghost-sm" id="home-see-audiobooks">Audiobooks</button>
+                <button class="btn-ghost-sm" id="home-see-podcasts">Podcasts</button>
+              </div>
             </div>
             <div class="pod-continue-grid"></div>
           `;
           const pGrid = pSec.querySelector('.pod-continue-grid');
-          inProgress.forEach((ep) => pGrid.appendChild(createContinuePodcastCard(ep)));
+          continueItems.forEach((entry) => {
+            if (entry.kind === 'abs') {
+              pGrid.appendChild(createContinueAudiobookCard(entry.book, entry.prog, true));
+            } else {
+              pGrid.appendChild(createContinuePodcastCard(entry.prog, true));
+            }
+          });
+          pSec.querySelector('#home-see-audiobooks').addEventListener('click', () => navigate('audiobooks'));
           pSec.querySelector('#home-see-podcasts').addEventListener('click', () => navigate('podcasts'));
           vc.appendChild(pSec);
         }
@@ -3383,10 +3397,62 @@
     }
   }
 
-  function getInProgressPodcasts() {
+  function isLibriVoxProgress(p) {
+    return Boolean(p && String(p.showId || '').startsWith('lv-'));
+  }
+
+  function getInProgressPodcasts(includeLibriVox = false) {
     return Object.values(state.podcastProgress || {})
-      .filter((p) => p && !p.completed && p.position > 5 && p.audioUrl)
+      .filter((p) => p && !p.completed && p.position > 5 && p.audioUrl && (includeLibriVox || !isLibriVoxProgress(p)))
       .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  }
+
+  async function loadAbsLibrary() {
+    try {
+      const data = await fetch('/api/audiobooks/library', { headers: getAbsHeaders() }).then((r) => r.json());
+      if (data && data.configured && !data.error) {
+        state.absLibrary = Array.isArray(data.books) ? data.books : [];
+        state.absProgress = data.progress && typeof data.progress === 'object' ? data.progress : {};
+      }
+      return data;
+    } catch {
+      return null;
+    }
+  }
+
+  function getInProgressAudiobooks() {
+    const items = [];
+    for (const book of state.absLibrary || []) {
+      const prog = state.absProgress?.[book.id];
+      if (prog && !prog.isFinished && prog.currentTime > 5) {
+        items.push({
+          kind: 'abs',
+          book,
+          prog,
+          updatedAt: prog.lastUpdate || 0
+        });
+      }
+    }
+    for (const prog of Object.values(state.podcastProgress || {})) {
+      if (isLibriVoxProgress(prog) && !prog.completed && prog.position > 5 && prog.audioUrl) {
+        items.push({
+          kind: 'librivox',
+          prog,
+          updatedAt: prog.updatedAt || 0
+        });
+      }
+    }
+    return items.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  }
+
+  function getContinueListeningItems() {
+    const audiobooks = getInProgressAudiobooks();
+    const podcasts = getInProgressPodcasts(false).map((prog) => ({
+      kind: 'podcast',
+      prog,
+      updatedAt: prog.updatedAt || 0
+    }));
+    return [...audiobooks, ...podcasts].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
   }
 
   async function syncCurrentPodcastProgress(completed = false) {
@@ -3478,14 +3544,19 @@
     updateMediaSession();
   }
 
-  function createContinuePodcastCard(prog) {
+  function createContinuePodcastCard(prog, showBadge = false) {
     const card = document.createElement('div');
     card.className = 'pod-continue-card';
     const pct = prog.duration > 0 ? Math.min(100, Math.round((prog.position / prog.duration) * 100)) : 0;
     const rem = prog.duration > 0 ? `${formatTime(Math.max(0, prog.duration - prog.position))} left` : formatTime(prog.position);
+    const isBook = isLibriVoxProgress(prog);
+    const badgeHtml = showBadge
+      ? `<span class="continue-type-badge ${isBook ? 'audiobook' : 'podcast'}">${isBook ? 'Audiobook' : 'Podcast'}</span>`
+      : '';
     card.innerHTML = `
       <img class="pod-continue-art" src="${escapeHtml(prog.artworkUrl || '/icon.svg')}" alt="" />
       <div class="pod-continue-info">
+        ${badgeHtml}
         <div class="pod-continue-title">${escapeHtml(prog.episodeTitle)}</div>
         <div class="pod-continue-show">${escapeHtml(prog.showTitle)} • ${rem}</div>
         <div class="pod-progress-track"><div class="pod-progress-fill" style="width:${pct}%"></div></div>
@@ -3503,6 +3574,53 @@
         { id: prog.showId, title: prog.showTitle, feedUrl: prog.feedUrl, artworkUrl: prog.artworkUrl }
       );
     });
+    return card;
+  }
+
+  async function resumeAbsBook(bookId) {
+    try {
+      const book = await fetch(`/api/audiobooks/item/${encodeURIComponent(bookId)}`, { headers: getAbsHeaders() }).then((r) => r.json());
+      if (book.error || !book.tracks?.length) {
+        navigate('audiobook', { id: bookId });
+        return;
+      }
+      const resumeTime = book.progress && !book.progress.isFinished ? Number(book.progress.currentTime || 0) : 0;
+      let targetTrack = book.tracks[0];
+      let seekInTrack = 0;
+      for (const t of book.tracks) {
+        const start = t.startOffset || 0;
+        const end = start + (t.duration || 0);
+        if (resumeTime >= start && resumeTime < end) {
+          targetTrack = t;
+          seekInTrack = Math.max(0, resumeTime - start);
+          break;
+        }
+      }
+      playAbsTrack(book, targetTrack, seekInTrack);
+      navigate('audiobook', { id: bookId });
+    } catch {
+      navigate('audiobook', { id: bookId });
+    }
+  }
+
+  function createContinueAudiobookCard(book, prog, showBadge = false) {
+    const card = document.createElement('div');
+    card.className = 'pod-continue-card';
+    const dur = Number(prog.duration || book.duration || 0);
+    const cur = Number(prog.currentTime || 0);
+    const pct = dur > 0 ? Math.min(100, Math.round((cur / dur) * 100)) : Math.round((prog.progress || 0) * 100);
+    const rem = dur > 0 ? `${formatTime(Math.max(0, dur - cur))} left` : `${pct}%`;
+    const badgeHtml = showBadge ? '<span class="continue-type-badge audiobook">Audiobook</span>' : '';
+    card.innerHTML = `
+      <img class="pod-continue-art" src="${book.hasCover ? absCoverUrl(book.id) : '/icon.svg'}" alt="" />
+      <div class="pod-continue-info">
+        ${badgeHtml}
+        <div class="pod-continue-title">${escapeHtml(book.title)}</div>
+        <div class="pod-continue-show">${escapeHtml(book.author || 'Audiobook')} • ${rem}</div>
+        <div class="pod-progress-track"><div class="pod-progress-fill" style="width:${pct}%"></div></div>
+      </div>
+    `;
+    card.addEventListener('click', () => resumeAbsBook(book.id));
     return card;
   }
 
@@ -4028,13 +4146,21 @@
     if (!item?.absItemId) return;
     state.lastPodSyncAt = Date.now();
     const absTime = (item.trackOffset || 0) + curSec;
+    const totalDur = item.bookDuration || durSec || 0;
+    state.absProgress[item.absItemId] = {
+      currentTime: absTime,
+      duration: totalDur,
+      progress: totalDur > 0 ? Math.min(1, absTime / totalDur) : 0,
+      isFinished: Boolean(isFinished),
+      lastUpdate: Date.now()
+    };
     try {
       await fetch(`/api/audiobooks/progress/${encodeURIComponent(item.absItemId)}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...getAbsHeaders() },
         body: JSON.stringify({
           currentTime: absTime,
-          duration: item.bookDuration || durSec,
+          duration: totalDur,
           isFinished
         })
       });
@@ -4080,6 +4206,7 @@
     $('topbar-title').textContent = 'Audiobooks';
     const vc = $('view-container');
     vc.innerHTML = `
+      <div id="ab-continue-wrap"></div>
       <div class="section-header">
         <h2>Your Audiobooks</h2>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
@@ -4146,11 +4273,28 @@
       }
     });
 
-    // Load Audiobookshelf library
+    const renderAbContinue = () => {
+      const cw = $('ab-continue-wrap');
+      if (!cw) return;
+      const inProg = getInProgressAudiobooks().slice(0, 6);
+      if (!inProg.length) {
+        cw.innerHTML = '';
+        return;
+      }
+      cw.innerHTML = `<section class="section"><div class="section-header"><h2>Continue Listening</h2></div><div class="pod-continue-grid"></div></section>`;
+      const grid = cw.querySelector('.pod-continue-grid');
+      inProg.forEach((entry) => {
+        if (entry.kind === 'abs') grid.appendChild(createContinueAudiobookCard(entry.book, entry.prog, false));
+        else grid.appendChild(createContinuePodcastCard(entry.prog, false));
+      });
+    };
+
+    // Load Audiobookshelf library + podcast/LibriVox state
     const libWrap = $('ab-library-wrap');
     try {
-      const data = await fetch('/api/audiobooks/library', { headers: getAbsHeaders() }).then((r) => r.json());
-      if (!data.configured) {
+      const [data] = await Promise.all([loadAbsLibrary(), loadPodcastState()]);
+      renderAbContinue();
+      if (!data || !data.configured) {
         libWrap.innerHTML = `
           <div class="empty-state">
             <h3>Connect Audiobookshelf</h3>

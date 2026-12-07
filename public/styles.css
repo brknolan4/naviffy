@@ -2049,6 +2049,24 @@ svg {
   flex: 1;
 }
 
+.continue-type-badge {
+  display: inline-block;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  padding: 1px 6px;
+  border-radius: 999px;
+  margin-bottom: 3px;
+  background: rgba(255, 255, 255, 0.1);
+  color: var(--text-secondary);
+}
+
+.continue-type-badge.audiobook {
+  background: rgba(29, 185, 84, 0.18);
+  color: var(--accent);
+}
+
 .pod-continue-title {
   font-size: 13px;
   font-weight: 700;
