@@ -1150,24 +1150,30 @@ function absRequestJson(method, fullUrl, token, payload = null, timeoutMs = 8000
 async function searchLibriVox(query) {
   const q = String(query || '').trim();
   if (!q) return [];
-  const fetchLv = async (paramName) => {
-    const p = new URLSearchParams({ [paramName]: `^${q}`, format: 'json', limit: '20' });
-    const data = await fetchJson(`https://librivox.org/api/feed/audiobooks/?${p.toString()}`, 7000).catch(() => null);
+  const fetchLv = async (qs) => {
+    const data = await fetchJson(`https://librivox.org/api/feed/audiobooks/?${qs}&format=json&limit=20`, 7000).catch(() => null);
     return Array.isArray(data?.books) ? data.books : [];
   };
-  let books = await fetchLv('title');
-  if (books.length < 5) {
-    const byAuthor = await fetchLv('author');
-    const seen = new Set(books.map((b) => b.id));
-    for (const b of byAuthor) {
-      if (!seen.has(b.id)) {
+  const calls = [fetchLv(`title=^${encodeURIComponent(q)}`)];
+  if (!/^the\s+/i.test(q)) {
+    calls.push(fetchLv(`title=^${encodeURIComponent(`The ${q}`)}`));
+  }
+  const lastWord = q.split(/\s+/).filter(Boolean).pop() || '';
+  if (lastWord.length >= 3) {
+    calls.push(fetchLv(`author=${encodeURIComponent(lastWord)}`));
+  }
+  const results = await Promise.all(calls);
+  const seen = new Set();
+  const books = [];
+  for (const list of results) {
+    for (const b of list) {
+      if (b && b.url_rss && !seen.has(b.id)) {
         seen.add(b.id);
         books.push(b);
       }
     }
   }
   return books
-    .filter((b) => b && b.url_rss)
     .slice(0, 20)
     .map((b) => ({
       id: `lv-${b.id}`,
