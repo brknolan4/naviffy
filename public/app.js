@@ -113,8 +113,10 @@
     podcastSkipFwd: 30,
     showPodcastsOnHome: true,
     offlineCapMB: 500, // 0 = Unlimited
+    offlineBooksCapMB: 2048, // 0 = Unlimited (per-device audiobook space cap)
     offlineBitRate: '192', // '0' = Original, '192', '128'
     autoDeletePlayedPods: true,
+    autoDeletePlayedBooks: true,
     uiScale: 1,
     absUrl: '',
     absToken: ''
@@ -1559,10 +1561,15 @@
     let songBytes = 0;
     let podCount = 0;
     let podBytes = 0;
+    let bookCount = 0;
+    let bookBytes = 0;
     for (const item of Object.values(state.offlineSongs || {})) {
       if (!item) continue;
       const sz = Number(item.sizeBytes || 0);
-      if (item.kind === 'podcast') {
+      if (item.kind === 'audiobook' || (item.kind === 'podcast' && String(item.showId || '').startsWith('lv-'))) {
+        bookCount += 1;
+        bookBytes += sz;
+      } else if (item.kind === 'podcast') {
         podCount += 1;
         podBytes += sz;
       } else {
@@ -1570,7 +1577,15 @@
         songBytes += sz;
       }
     }
-    return { songCount, songBytes, podCount, podBytes, totalBytes: songBytes + podBytes };
+    return {
+      songCount,
+      songBytes,
+      podCount,
+      podBytes,
+      bookCount,
+      bookBytes,
+      totalBytes: songBytes + podBytes + bookBytes
+    };
   }
 
   function offlineSongStreamUrl(id) {
@@ -1587,6 +1602,12 @@
     const capMB = Number(state.settings?.offlineCapMB ?? 500);
     if (!capMB || capMB <= 0) return false;
     return currentBytes + addBytes > capMB * 1024 * 1024;
+  }
+
+  function isBookCapExceeded(currentBookBytes, addBytes = 0) {
+    const capMB = Number(state.settings?.offlineBooksCapMB ?? 2048);
+    if (!capMB || capMB <= 0) return false;
+    return currentBookBytes + addBytes > capMB * 1024 * 1024;
   }
 
   async function cacheSongsOffline(songs, btnEl = null) {
@@ -1731,6 +1752,114 @@
     }
   }
 
+  async function cacheAudiobookOffline(book, btnEl = null) {
+    if (!('caches' in window)) {
+      showToast('Offline caching requires HTTPS (use your Tailscale HTTPS link)');
+      return;
+    }
+    const tracks = book?.tracks || [];
+    if (!tracks.length) {
+      showToast('No audio tracks to cache');
+      return;
+    }
+    const mapKey = `abs:${book.id}`;
+    const stats = getOfflineBreakdown();
+    if (!state.offlineSongs[mapKey] && (isBookCapExceeded(stats.bookBytes) || isCapExceeded(stats.totalBytes))) {
+      showToast('Audiobook or total storage cap reached — adjust in Settings');
+      return;
+    }
+    navigator.storage?.persist?.().catch(() => {});
+    if (btnEl) {
+      btnEl.disabled = true;
+      btnEl.textContent = `Downloading 0/${tracks.length}...`;
+    }
+    const cacheUrls = [];
+    let totalBookBytes = 0;
+    try {
+      const cache = await caches.open(OFFLINE_AUDIO_CACHE);
+      for (let i = 0; i < tracks.length; i += 1) {
+        const tr = tracks[i];
+        const cacheUrl = `/offline-audio/abs-${encodeURIComponent(tr.contentUrl)}`;
+        if (btnEl) btnEl.textContent = tracks.length > 1 ? `Downloading ${i + 1}/${tracks.length}...` : 'Downloading...';
+        const res = await fetch(absStreamUrl(tr.contentUrl));
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const blob = await res.blob();
+        const curStats = getOfflineBreakdown();
+        if (isBookCapExceeded(curStats.bookBytes + totalBookBytes, blob.size)) {
+          for (const u of cacheUrls) await cache.delete(u);
+          showToast(`Book (${formatMB(totalBookBytes + blob.size)}) exceeds your Audiobooks cap — increase in Settings`);
+          if (btnEl) {
+            btnEl.disabled = false;
+            btnEl.textContent = '↓ Save Offline';
+          }
+          return;
+        }
+        if (isCapExceeded(curStats.totalBytes + totalBookBytes, blob.size)) {
+          for (const u of cacheUrls) await cache.delete(u);
+          showToast(`Book (${formatMB(totalBookBytes + blob.size)}) exceeds your total storage cap — increase in Settings`);
+          if (btnEl) {
+            btnEl.disabled = false;
+            btnEl.textContent = '↓ Save Offline';
+          }
+          return;
+        }
+        await cache.put(
+          cacheUrl,
+          new Response(blob, {
+            status: 200,
+            headers: {
+              'Content-Type': res.headers.get('Content-Type') || 'audio/mp4',
+              'Accept-Ranges': 'bytes'
+            }
+          })
+        );
+        cacheUrls.push(cacheUrl);
+        totalBookBytes += blob.size;
+      }
+      state.offlineSongs[mapKey] = {
+        kind: 'audiobook',
+        bookId: book.id,
+        id: book.id,
+        title: book.title || 'Audiobook',
+        author: book.author || 'Audiobook',
+        narrator: book.narrator || '',
+        description: book.description || '',
+        duration: book.duration || 0,
+        tracks: tracks.map((t) => ({
+          index: t.index,
+          title: t.title,
+          duration: t.duration,
+          startOffset: t.startOffset,
+          contentUrl: t.contentUrl
+        })),
+        chapters: (book.chapters || []).map((c) => ({
+          id: c.id,
+          title: c.title,
+          start: c.start,
+          end: c.end
+        })),
+        cacheUrls,
+        sizeBytes: totalBookBytes
+      };
+      localStorage.setItem(OFFLINE_SONGS_KEY, JSON.stringify(state.offlineSongs));
+      showToast(`Saved "${book.title}" (${formatMB(totalBookBytes)}) offline`);
+      if (btnEl) {
+        btnEl.disabled = false;
+        btnEl.textContent = `✓ Saved Offline (${formatMB(totalBookBytes)})`;
+      }
+    } catch (err) {
+      if ('caches' in window && cacheUrls.length) {
+        const cache = await caches.open(OFFLINE_AUDIO_CACHE);
+        for (const u of cacheUrls) await cache.delete(u);
+      }
+      showToast(`Audiobook download failed: ${err.message}`);
+      if (btnEl) {
+        btnEl.disabled = false;
+        btnEl.textContent = '↓ Save Offline';
+      }
+    }
+  }
+
   async function removeOfflineItem(mapKey, silent = false) {
     const item = state.offlineSongs[mapKey];
     if (!item) return;
@@ -1738,7 +1867,10 @@
       try {
         const cache = await caches.open(OFFLINE_AUDIO_CACHE);
         if (item.cacheUrl) await cache.delete(item.cacheUrl);
-        if (item.id) await cache.delete(`/offline-audio/${encodeURIComponent(item.id)}`);
+        if (Array.isArray(item.cacheUrls)) {
+          for (const u of item.cacheUrls) await cache.delete(u);
+        }
+        if (item.id && item.kind !== 'audiobook') await cache.delete(`/offline-audio/${encodeURIComponent(item.id)}`);
       } catch {
         // ignore
       }
@@ -1758,12 +1890,17 @@
     }
     const keys = Object.keys(state.offlineSongs).filter((k) => {
       const item = state.offlineSongs[k];
-      return kind === 'podcast' ? item?.kind === 'podcast' : item?.kind !== 'podcast';
+      if (!item) return false;
+      const isBook = item.kind === 'audiobook' || (item.kind === 'podcast' && String(item.showId || '').startsWith('lv-'));
+      if (kind === 'audiobook') return isBook;
+      if (kind === 'podcast') return item.kind === 'podcast' && !isBook;
+      return item.kind !== 'podcast' && !isBook;
     });
     for (const k of keys) {
       await removeOfflineItem(k, true);
     }
-    showToast(`Cleared ${keys.length} cached ${kind === 'podcast' ? 'podcast episode(s)' : 'music track(s)'}`);
+    const label = kind === 'audiobook' ? 'audiobook(s)' : kind === 'podcast' ? 'podcast episode(s)' : 'music track(s)';
+    showToast(`Cleared ${keys.length} cached ${label}`);
   }
 
   // --- Shared UI Builders ---
@@ -2622,6 +2759,7 @@
             <div class="storage-bar-track">
               <div id="storage-bar-music" class="storage-bar-music" style="width:0%"></div>
               <div id="storage-bar-pod" class="storage-bar-pod" style="width:0%"></div>
+              <div id="storage-bar-book" class="storage-bar-book" style="width:0%"></div>
             </div>
             <div class="storage-stats-row">
               <span id="storage-summary-text">Calculating...</span>
@@ -2630,8 +2768,8 @@
           </div>
           <div class="settings-row">
             <div>
-              <div class="settings-label">Storage Cap (Per Device)</div>
-              <div class="settings-desc">Set tighter on iPhone, larger on Mac</div>
+              <div class="settings-label">Total Storage Cap (Per Device)</div>
+              <div class="settings-desc">Combined limit for music, podcasts, and audiobooks</div>
             </div>
             <select id="setting-offline-cap" class="settings-select">
               <option value="250"${Number(s.offlineCapMB) === 250 ? ' selected' : ''}>250 MB</option>
@@ -2639,7 +2777,22 @@
               <option value="1024"${Number(s.offlineCapMB) === 1024 ? ' selected' : ''}>1 GB</option>
               <option value="2048"${Number(s.offlineCapMB) === 2048 ? ' selected' : ''}>2 GB</option>
               <option value="5120"${Number(s.offlineCapMB) === 5120 ? ' selected' : ''}>5 GB</option>
+              <option value="10240"${Number(s.offlineCapMB) === 10240 ? ' selected' : ''}>10 GB</option>
               <option value="0"${Number(s.offlineCapMB) === 0 ? ' selected' : ''}>Unlimited</option>
+            </select>
+          </div>
+          <div class="settings-row">
+            <div>
+              <div class="settings-label">Audiobooks Space Cap (Per Device)</div>
+              <div class="settings-desc">Dedicated space budget for offline audiobooks (typical book: 200–500 MB)</div>
+            </div>
+            <select id="setting-offline-books-cap" class="settings-select">
+              <option value="500"${Number(s.offlineBooksCapMB) === 500 ? ' selected' : ''}>500 MB</option>
+              <option value="1024"${Number(s.offlineBooksCapMB) === 1024 ? ' selected' : ''}>1 GB</option>
+              <option value="2048"${Number(s.offlineBooksCapMB ?? 2048) === 2048 ? ' selected' : ''}>2 GB</option>
+              <option value="5120"${Number(s.offlineBooksCapMB) === 5120 ? ' selected' : ''}>5 GB</option>
+              <option value="10240"${Number(s.offlineBooksCapMB) === 10240 ? ' selected' : ''}>10 GB</option>
+              <option value="0"${Number(s.offlineBooksCapMB) === 0 ? ' selected' : ''}>Unlimited</option>
             </select>
           </div>
           <div class="settings-row">
@@ -2663,8 +2816,19 @@
               <option value="false"${s.autoDeletePlayedPods === false ? ' selected' : ''}>Off</option>
             </select>
           </div>
+          <div class="settings-row">
+            <div>
+              <div class="settings-label">Auto-Delete Finished Audiobooks</div>
+              <div class="settings-desc">Reclaim space automatically when a cached audiobook finishes</div>
+            </div>
+            <select id="setting-autodel-book" class="settings-select">
+              <option value="true"${s.autoDeletePlayedBooks !== false ? ' selected' : ''}>On</option>
+              <option value="false"${s.autoDeletePlayedBooks === false ? ' selected' : ''}>Off</option>
+            </select>
+          </div>
           <div class="settings-actions">
             <button id="settings-play-offline" class="btn-primary" style="padding:7px 13px;font-size:12px">Play Offline Music</button>
+            <button id="settings-clear-books" class="btn-ghost-sm">Clear Audiobooks</button>
             <button id="settings-clear-pods" class="btn-ghost-sm">Clear Podcasts</button>
             <button id="settings-clear-music" class="btn-ghost-sm">Clear Music</button>
             <button id="settings-clear-offline" class="btn-ghost-sm">Clear All</button>
@@ -2868,14 +3032,16 @@
     const summaryEl = $('storage-summary-text');
     const quotaEl = $('storage-quota-text');
     if (summaryEl) {
-      summaryEl.textContent = `Music: ${stats.songCount} (${formatMB(stats.songBytes)}) • Podcasts: ${stats.podCount} (${formatMB(stats.podBytes)})`;
+      summaryEl.textContent = `Music: ${stats.songCount} (${formatMB(stats.songBytes)}) • Podcasts: ${stats.podCount} (${formatMB(stats.podBytes)}) • Audiobooks: ${stats.bookCount} (${formatMB(stats.bookBytes)})`;
     }
     if (capBytes > 0) {
       const mPct = Math.min(100, (stats.songBytes / capBytes) * 100);
       const pPct = Math.min(100 - mPct, (stats.podBytes / capBytes) * 100);
+      const bPct = Math.min(100 - mPct - pPct, (stats.bookBytes / capBytes) * 100);
       const nearCap = stats.totalBytes / capBytes >= 0.85;
       $('storage-bar-music').style.width = `${mPct.toFixed(1)}%`;
       $('storage-bar-pod').style.width = `${pPct.toFixed(1)}%`;
+      if ($('storage-bar-book')) $('storage-bar-book').style.width = `${bPct.toFixed(1)}%`;
       $('storage-bar-music').classList.toggle('storage-bar-warn', nearCap);
       if (quotaEl) quotaEl.textContent = `${formatMB(stats.totalBytes)} / ${capMB >= 1024 ? `${(capMB / 1024).toFixed(0)} GB` : `${capMB} MB`} cap`;
     } else if (quotaEl) {
@@ -2898,13 +3064,20 @@
       cachedEntries.forEach(([key, item]) => {
         const row = document.createElement('div');
         row.className = 'cached-item-row';
+        const isLvBook = item.kind === 'podcast' && String(item.showId || '').startsWith('lv-');
+        const isAbsBook = item.kind === 'audiobook';
+        const icon = isAbsBook || isLvBook ? '📖 ' : item.kind === 'podcast' ? '🎙 ' : '♪ ';
+        const subLabel = isAbsBook ? (item.author || 'Audiobook') : item.kind === 'podcast' ? item.showTitle : item.artist;
         row.innerHTML = `
-          <div class="cached-item-info">
-            <div class="cached-item-title">${item.kind === 'podcast' ? '🎙 ' : '♪ '}${escapeHtml(item.title)}</div>
-            <div class="cached-item-sub">${escapeHtml(item.kind === 'podcast' ? item.showTitle : item.artist)} • ${formatMB(item.sizeBytes)}</div>
+          <div class="cached-item-info"${isAbsBook ? ' style="cursor:pointer"' : ''}>
+            <div class="cached-item-title">${icon}${escapeHtml(item.title)}</div>
+            <div class="cached-item-sub">${escapeHtml(subLabel || '')} • ${formatMB(item.sizeBytes)}</div>
           </div>
           <button type="button" class="btn-ghost-sm cached-del-btn" title="Remove">✕</button>
         `;
+        if (isAbsBook) {
+          row.querySelector('.cached-item-info').addEventListener('click', () => navigate('audiobook', { id: item.bookId || item.id }));
+        }
         row.querySelector('.cached-del-btn').addEventListener('click', async () => {
           await removeOfflineItem(key);
           renderSettings();
@@ -2915,7 +3088,13 @@
 
     $('setting-offline-cap').addEventListener('change', (e) => {
       saveSettings({ offlineCapMB: Number(e.target.value) });
-      showToast('Device storage cap updated');
+      showToast('Total storage cap updated');
+      renderSettings();
+    });
+
+    $('setting-offline-books-cap').addEventListener('change', (e) => {
+      saveSettings({ offlineBooksCapMB: Number(e.target.value) });
+      showToast('Audiobooks space cap updated');
       renderSettings();
     });
 
@@ -2929,14 +3108,24 @@
       showToast('Auto-delete played podcasts updated');
     });
 
+    $('setting-autodel-book').addEventListener('change', (e) => {
+      saveSettings({ autoDeletePlayedBooks: e.target.value === 'true' });
+      showToast('Auto-delete finished audiobooks updated');
+    });
+
     $('settings-play-offline').addEventListener('click', () => {
-      const songs = Object.values(state.offlineSongs).filter((x) => x && x.kind !== 'podcast');
+      const songs = Object.values(state.offlineSongs).filter((x) => x && x.kind !== 'podcast' && x.kind !== 'audiobook');
       if (!songs.length) {
         showToast('No offline music cached yet — tap "Save Offline" on Favorites or a Playlist');
         return;
       }
       playSongList(songs, 0);
       showToast(`Playing ${songs.length} offline tracks`);
+    });
+
+    $('settings-clear-books').addEventListener('click', async () => {
+      await clearOfflineAudioCache('audiobook');
+      renderSettings();
     });
 
     $('settings-clear-pods').addEventListener('click', async () => {
@@ -4154,6 +4343,11 @@
       isFinished: Boolean(isFinished),
       lastUpdate: Date.now()
     };
+    if (isFinished && state.settings?.autoDeletePlayedBooks !== false && state.offlineSongs[`abs:${item.absItemId}`]) {
+      removeOfflineItem(`abs:${item.absItemId}`, true).then(() => {
+        showToast('Finished audiobook removed from offline cache');
+      });
+    }
     try {
       await fetch(`/api/audiobooks/progress/${encodeURIComponent(item.absItemId)}`, {
         method: 'POST',
@@ -4315,6 +4509,7 @@
       books.forEach((b) => {
         const p = progMap[b.id];
         const pct = p ? Math.round((p.progress || 0) * 100) : 0;
+        const isOff = Boolean(state.offlineSongs[`abs:${b.id}`]);
         const card = document.createElement('div');
         card.className = 'media-card';
         card.innerHTML = `
@@ -4322,13 +4517,32 @@
             <img class="media-card-art" src="${b.hasCover ? absCoverUrl(b.id) : '/icon.svg'}" loading="lazy" alt="" />
           </div>
           <div class="media-card-title">${escapeHtml(b.title)}</div>
-          <div class="media-card-sub">${escapeHtml(b.author || 'Audiobook')}${pct > 0 ? ` • ${pct}%` : ''}</div>
+          <div class="media-card-sub">${escapeHtml(b.author || 'Audiobook')}${pct > 0 ? ` • ${pct}%` : ''}${isOff ? ' • ✓ Offline' : ''}</div>
         `;
         card.addEventListener('click', () => navigate('audiobook', { id: b.id }));
         grid.appendChild(card);
       });
     } catch (err) {
-      libWrap.innerHTML = `<div class="empty-state"><h3>Couldn't reach Audiobookshelf</h3><p>${escapeHtml(err.message)} — check URL &amp; API Token in Settings.</p></div>`;
+      const offlineBooks = Object.values(state.offlineSongs || {}).filter((x) => x && x.kind === 'audiobook');
+      if (offlineBooks.length) {
+        libWrap.innerHTML = '<div class="card-grid"></div>';
+        const grid = libWrap.querySelector('.card-grid');
+        offlineBooks.forEach((b) => {
+          const card = document.createElement('div');
+          card.className = 'media-card';
+          card.innerHTML = `
+            <div class="media-card-art-wrap">
+              <img class="media-card-art" src="/icon.svg" alt="" />
+            </div>
+            <div class="media-card-title">${escapeHtml(b.title)}</div>
+            <div class="media-card-sub">${escapeHtml(b.author || 'Audiobook')} • ✓ Offline (${formatMB(b.sizeBytes)})</div>
+          `;
+          card.addEventListener('click', () => navigate('audiobook', { id: b.bookId || b.id }));
+          grid.appendChild(card);
+        });
+      } else {
+        libWrap.innerHTML = `<div class="empty-state"><h3>Couldn't reach Audiobookshelf</h3><p>${escapeHtml(err.message)} — check URL &amp; API Token in Settings.</p></div>`;
+      }
     }
   }
 
@@ -4336,12 +4550,33 @@
     const vc = $('view-container');
     vc.innerHTML = '<p style="color:var(--text-secondary)">Loading audiobook...</p>';
     try {
-      const book = await fetch(`/api/audiobooks/item/${encodeURIComponent(bookId)}`, { headers: getAbsHeaders() }).then((r) => r.json());
-      if (book.error) throw new Error(book.error);
+      let book = null;
+      try {
+        const res = await fetch(`/api/audiobooks/item/${encodeURIComponent(bookId)}`, { headers: getAbsHeaders() }).then((r) => r.json());
+        if (!res.error) book = res;
+      } catch {
+        // offline fallback below
+      }
+      const cachedBook = state.offlineSongs[`abs:${bookId}`];
+      if (!book && cachedBook) {
+        book = {
+          id: cachedBook.bookId || bookId,
+          title: cachedBook.title,
+          author: cachedBook.author,
+          narrator: cachedBook.narrator,
+          description: cachedBook.description,
+          duration: cachedBook.duration,
+          tracks: cachedBook.tracks || [],
+          chapters: cachedBook.chapters || [],
+          progress: state.absProgress?.[bookId] || null
+        };
+      }
+      if (!book) throw new Error('Audiobook unavailable offline — save it offline first while connected');
       $('topbar-title').textContent = book.title;
       const tracks = book.tracks || [];
       const chapters = book.chapters || [];
       const curTime = book.progress?.currentTime || 0;
+      const offEntry = state.offlineSongs[`abs:${book.id}`];
 
       const jumpToTime = (sec) => {
         if (!tracks.length) return showToast('No audio tracks in this book');
@@ -4351,13 +4586,14 @@
 
       vc.innerHTML = `
         <div class="detail-hero">
-          <img class="detail-art" src="${absCoverUrl(book.id)}" alt="" />
+          <img class="detail-art" src="${absCoverUrl(book.id)}" onerror="this.src='/icon.svg'" alt="" />
           <div class="detail-meta">
-            <div class="detail-type">Audiobook</div>
+            <div class="detail-type">Audiobook${offEntry ? ' • ✓ Saved Offline' : ''}</div>
             <h1 class="detail-title">${escapeHtml(book.title)}</h1>
             <div class="detail-sub">${escapeHtml([book.author, book.narrator ? `Narrated by ${book.narrator}` : '', formatTime(book.duration)].filter(Boolean).join(' • '))}</div>
             <div class="detail-actions">
               <button id="ab-resume-btn" class="btn-primary">${curTime > 10 ? `Resume (${formatTime(curTime)})` : 'Play Book'}</button>
+              <button id="ab-offline-btn" class="btn-secondary">${offEntry ? `✓ Saved Offline (${formatMB(offEntry.sizeBytes)})` : '↓ Save Offline'}</button>
             </div>
           </div>
         </div>
@@ -4366,6 +4602,17 @@
       `;
 
       $('ab-resume-btn').addEventListener('click', () => jumpToTime(curTime));
+      $('ab-offline-btn').addEventListener('click', async (e) => {
+        const btn = e.currentTarget;
+        const key = `abs:${book.id}`;
+        if (state.offlineSongs[key]) {
+          await removeOfflineItem(key);
+          renderAudiobookDetail(book.id);
+        } else {
+          await cacheAudiobookOffline(book, btn);
+          if (state.offlineSongs[key]) renderAudiobookDetail(book.id);
+        }
+      });
 
       const list = $('ab-chapters-list');
       if (chapters.length) {

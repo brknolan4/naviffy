@@ -13,6 +13,28 @@ self.addEventListener('activate', (event) => {
   event.waitUntil(self.clients.claim());
 });
 
+async function respondWithRange(cached, request) {
+  const rangeHeader = request.headers.get('range');
+  if (!rangeHeader) return cached;
+  const buf = await cached.arrayBuffer();
+  const total = buf.byteLength;
+  const match = /bytes=(\d+)-(\d*)/i.exec(rangeHeader);
+  if (!match) return new Response(buf, { status: 200, headers: cached.headers });
+  const start = Math.min(Number(match[1]) || 0, Math.max(0, total - 1));
+  const end = match[2] ? Math.min(Number(match[2]), total - 1) : total - 1;
+  const slice = buf.slice(start, end + 1);
+  return new Response(slice, {
+    status: 206,
+    statusText: 'Partial Content',
+    headers: {
+      'Content-Type': cached.headers.get('Content-Type') || 'audio/mp4',
+      'Content-Range': `bytes ${start}-${end}/${total}`,
+      'Content-Length': String(slice.byteLength),
+      'Accept-Ranges': 'bytes'
+    }
+  });
+}
+
 self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
   if (event.request.method !== 'GET') return;
@@ -26,7 +48,7 @@ self.addEventListener('fetch', (event) => {
           const cached =
             (await cache.match(`/offline-audio/song-${encodeURIComponent(songId)}`)) ||
             (await cache.match(`/offline-audio/${encodeURIComponent(songId)}`));
-          if (cached) return cached;
+          if (cached) return respondWithRange(cached, event.request);
           return fetch(event.request);
         })
       );
@@ -34,14 +56,29 @@ self.addEventListener('fetch', (event) => {
     }
   }
 
-  // Serve cached offline podcast episodes directly when available
+  // Serve cached offline podcast / LibriVox episodes directly when available
   if (url.pathname === '/api/radio-proxy') {
     const rawUrl = url.searchParams.get('url');
     if (rawUrl) {
       event.respondWith(
         caches.open(AUDIO_CACHE).then(async (cache) => {
           const cached = await cache.match(`/offline-audio/pod-${encodeURIComponent(rawUrl)}`);
-          if (cached) return cached;
+          if (cached) return respondWithRange(cached, event.request);
+          return fetch(event.request);
+        })
+      );
+      return;
+    }
+  }
+
+  // Serve cached offline Audiobookshelf tracks directly when available
+  if (url.pathname === '/api/audiobooks/stream') {
+    const rawPath = url.searchParams.get('path');
+    if (rawPath) {
+      event.respondWith(
+        caches.open(AUDIO_CACHE).then(async (cache) => {
+          const cached = await cache.match(`/offline-audio/abs-${encodeURIComponent(rawPath)}`);
+          if (cached) return respondWithRange(cached, event.request);
           return fetch(event.request);
         })
       );
