@@ -2556,7 +2556,24 @@
       const newest = newestRes.albumList2?.album || [];
       const frequent = frequentRes.albumList2?.album || [];
 
-      vc.innerHTML = `<div class="greeting">${getGreeting()}</div>`;
+      vc.innerHTML = `
+        <div class="greeting">${getGreeting()}</div>
+        <div class="mobile-quick-hubs" id="mobile-quick-hubs">
+          <button type="button" class="mobile-hub-pill" data-mhub="concerts">🎸 Live Concerts</button>
+          <button type="button" class="mobile-hub-pill" data-mhub="audiobooks">📚 Audiobooks</button>
+          <button type="button" class="mobile-hub-pill" data-mhub="driving">🚗 Driving Mode</button>
+          <button type="button" class="mobile-hub-pill" data-mhub="queue">☰ Queue</button>
+          <button type="button" class="mobile-hub-pill" data-mhub="stats">📊 Stats</button>
+        </div>
+      `;
+
+      vc.querySelectorAll('[data-mhub]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const target = btn.dataset.mhub;
+          if (target === 'driving') openDrivingMode();
+          else navigate(target);
+        });
+      });
 
       // Quick Picks (recent albums only)
       if (state.settings.showQuickPicks && recent.length) {
@@ -5942,7 +5959,20 @@
   });
 
   if ('serviceWorker' in navigator) {
-    navigator.serviceWorker.register('/sw.js').catch(() => {});
+    let swReloading = false;
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (swReloading) return;
+      swReloading = true;
+      window.location.reload();
+    });
+    navigator.serviceWorker
+      .register('/sw.js', { updateViaCache: 'none' })
+      .then((reg) => {
+        document.addEventListener('visibilitychange', () => {
+          if (document.visibilityState === 'visible') reg.update().catch(() => {});
+        });
+      })
+      .catch(() => {});
   }
   applyUiScale();
   renderEqModalState();

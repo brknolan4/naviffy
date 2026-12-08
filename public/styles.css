@@ -1348,7 +1348,7 @@ svg {
 
   .mobile-nav {
     display: grid;
-    grid-template-columns: repeat(4, 1fr);
+    grid-template-columns: repeat(5, 1fr);
     position: fixed;
     left: 0;
     right: 0;
@@ -3108,4 +3108,46 @@ svg {
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
+}
+
+/* Mobile Quick-Hub Pills on Home (iPhone / Small Screens) */
+.mobile-quick-hubs {
+  display: none;
+}
+
+@media (max-width: 768px) {
+  .mobile-quick-hubs {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    overflow-x: auto;
+    padding-bottom: 6px;
+    margin-bottom: 14px;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+  }
+
+  .mobile-quick-hubs::-webkit-scrollbar {
+    display: none;
+  }
+
+  .mobile-hub-pill {
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 8px 14px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    color: var(--text-primary);
+    font-size: 13px;
+    font-weight: 700;
+    white-space: nowrap;
+  }
+
+  .mobile-hub-pill:active {
+    background: rgba(29, 185, 84, 0.25);
+    border-color: var(--accent-bright);
+  }
 }

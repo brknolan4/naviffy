@@ -1,4 +1,4 @@
-const SHELL_CACHE = 'naviffy-shell-v4';
+const SHELL_CACHE = 'naviffy-shell-v5';
 const AUDIO_CACHE = 'naviffy-offline-audio-v1';
 const SHELL_FILES = ['/', '/index.html', '/styles.css', '/app.js', '/icon.svg', '/manifest.json'];
 
@@ -10,7 +10,18 @@ self.addEventListener('install', (event) => {
 });
 
 self.addEventListener('activate', (event) => {
-  event.waitUntil(self.clients.claim());
+  event.waitUntil(
+    caches
+      .keys()
+      .then((keys) =>
+        Promise.all(
+          keys
+            .filter((k) => k.startsWith('naviffy-shell-') && k !== SHELL_CACHE)
+            .map((k) => caches.delete(k))
+        )
+      )
+      .then(() => self.clients.claim())
+  );
 });
 
 async function respondWithRange(cached, request) {
@@ -86,10 +97,10 @@ self.addEventListener('fetch', (event) => {
     }
   }
 
-  // Network-first for app shell assets with offline cache fallback
+  // Network-first (bypassing HTTP cache) for app shell assets with offline cache fallback
   if (SHELL_FILES.includes(url.pathname)) {
     event.respondWith(
-      fetch(event.request)
+      fetch(event.request, { cache: 'no-store' })
         .then((res) => {
           const clone = res.clone();
           caches.open(SHELL_CACHE).then((cache) => cache.put(event.request, clone));
