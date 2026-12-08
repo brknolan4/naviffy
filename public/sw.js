@@ -1,4 +1,4 @@
-const SHELL_CACHE = 'naviffy-shell-v5';
+const SHELL_CACHE = 'naviffy-shell-v6';
 const AUDIO_CACHE = 'naviffy-offline-audio-v1';
 const SHELL_FILES = ['/', '/index.html', '/styles.css', '/app.js', '/icon.svg', '/manifest.json'];
 

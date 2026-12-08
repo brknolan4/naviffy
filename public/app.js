@@ -1192,6 +1192,7 @@
     $('player-slsk-btn').classList.toggle('hidden', !(isRadio && radioMeta?.title));
     $('np-radio-bar')?.classList.toggle('hidden', !isRadio);
     $('np-slsk-btn')?.classList.toggle('hidden', !(isRadio && radioMeta?.title));
+    updateNowPlayingOfflineBtn();
     updateRadioTimeshiftUI();
     $('player-speed-btn').classList.toggle('hidden', !isPodcast);
     $('np-speed-btn').classList.toggle('hidden', !isPodcast);
@@ -1337,6 +1338,73 @@
     if (state.radioNowPlaying?.title) {
       openInSoulseek(state.radioNowPlaying.artist, state.radioNowPlaying.title);
     }
+  });
+
+  // --- 1-Tap Save Currently Playing Offline (Song, Podcast, or Audiobook) ---
+  function getCurrentOfflineCacheKey() {
+    const item = state.currentItem;
+    if (!item || item.type === 'radio' || item.directUrl) return null;
+    if (item.type === 'song') return `song:${item.id}`;
+    if (item.type === 'podcast') {
+      if (item.absItemId) return `abs:${item.absItemId}`;
+      if (item.audioUrl) return `pod:${item.audioUrl}`;
+    }
+    return null;
+  }
+
+  function updateNowPlayingOfflineBtn() {
+    const btn = $('np-offline-btn');
+    if (!btn) return;
+    const key = getCurrentOfflineCacheKey();
+    if (!key) {
+      btn.classList.add('hidden');
+      return;
+    }
+    btn.classList.remove('hidden');
+    const cached = Boolean(state.offlineSongs?.[key] || (key.startsWith('song:') && state.offlineSongs?.[key.slice(5)]));
+    btn.classList.toggle('is-cached', cached);
+    btn.title = cached ? 'Saved Offline (Tap to view/remove)' : 'Save Currently Playing Offline';
+    btn.innerHTML = cached
+      ? '<svg viewBox="0 0 24 24"><path d="M9 16.2L4.8 12l-1.4 1.4L9 19 21 7l-1.4-1.4L9 16.2z"/></svg>'
+      : '<svg viewBox="0 0 24 24"><path d="M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z"/></svg>';
+  }
+
+  $('np-offline-btn')?.addEventListener('click', async () => {
+    const item = state.currentItem;
+    const key = getCurrentOfflineCacheKey();
+    if (!item || !key) return;
+    if (state.offlineSongs?.[key] || (key.startsWith('song:') && state.offlineSongs?.[key.slice(5)])) {
+      showToast('Already saved offline — manage in Settings → Storage');
+      return;
+    }
+    if (item.type === 'song') {
+      await cacheSongsOffline([item]);
+    } else if (item.type === 'podcast' && item.absItemId) {
+      try {
+        showToast('Loading audiobook details to save offline...');
+        const book = await fetch(`/api/audiobooks/item/${encodeURIComponent(item.absItemId)}`, { headers: getAbsHeaders() }).then((r) => r.json());
+        if (book && !book.error) await cacheAudiobookOffline(book);
+        else showToast('Could not load audiobook for offline save');
+      } catch (err) {
+        showToast(`Offline save failed: ${err.message}`);
+      }
+    } else if (item.type === 'podcast' && item.audioUrl) {
+      const ep = {
+        guid: item.guid,
+        title: item.title,
+        audioUrl: item.audioUrl,
+        duration: item.duration || audio.duration || 0,
+        artworkUrl: item.artworkUrl || ''
+      };
+      const show = {
+        id: item.showId || '',
+        title: item.showTitle || 'Podcast',
+        feedUrl: item.feedUrl || '',
+        artworkUrl: item.artworkUrl || ''
+      };
+      await cachePodcastEpisodeOffline(ep, show);
+    }
+    updateNowPlayingOfflineBtn();
   });
 
   // --- Live Radio Superpowers: Time-Shift Rewind & 1-Tap Song ID ---
@@ -3355,167 +3423,39 @@
     const serverLabel = state.auth?.serverUrl || 'Docker Default (NAVIDROME_URL)';
 
     vc.innerHTML = `
+      <div class="settings-jump-bar" id="settings-jump-bar">
+        <button type="button" class="settings-jump-pill active" data-sjump="set-sec-storage">💾 Storage</button>
+        <button type="button" class="settings-jump-pill" data-sjump="set-sec-server">🔌 Server</button>
+        <button type="button" class="settings-jump-pill" data-sjump="set-sec-audio">🎵 Audio</button>
+        <button type="button" class="settings-jump-pill" data-sjump="set-sec-radio">📻 Radio &amp; Apps</button>
+        <button type="button" class="settings-jump-pill" data-sjump="set-sec-podcasts">🎙️ Podcasts</button>
+        <button type="button" class="settings-jump-pill" data-sjump="set-sec-ui">🎨 Interface</button>
+      </div>
       <div class="settings-grid">
-        <div class="settings-card">
-          <h3>Server &amp; Connection</h3>
-          <div class="settings-row">
-            <div>
-              <div class="settings-label">Navidrome Server</div>
-              <div class="settings-desc">${escapeHtml(serverLabel)}</div>
-            </div>
-            <span id="settings-conn-pill" class="status-pill">Checking...</span>
-          </div>
-          <div class="settings-row">
-            <div>
-              <div class="settings-label">Signed-in User</div>
-              <div class="settings-desc">${escapeHtml(state.auth?.username || 'Unknown')}</div>
-            </div>
-          </div>
-          <div class="settings-actions">
-            <button id="settings-scan-btn" class="btn-primary" style="padding:9px 16px;font-size:13px">Scan Library Now</button>
-            <button id="settings-signout-btn" class="btn-secondary" style="padding:9px 16px;font-size:13px">Sign Out</button>
-          </div>
-        </div>
-
-        <div class="settings-card">
-          <h3>Audio &amp; Streaming</h3>
-          <div class="settings-row">
-            <div>
-              <div class="settings-label">Streaming Quality</div>
-              <div class="settings-desc">Lower bitrates save bandwidth on cellular or travel Wi-Fi</div>
-            </div>
-            <select id="setting-bitrate" class="settings-select">
-              <option value="0"${String(s.maxBitRate) === '0' ? ' selected' : ''}>Original (Lossless)</option>
-              <option value="320"${String(s.maxBitRate) === '320' ? ' selected' : ''}>320 kbps MP3</option>
-              <option value="192"${String(s.maxBitRate) === '192' ? ' selected' : ''}>192 kbps MP3</option>
-              <option value="128"${String(s.maxBitRate) === '128' ? ' selected' : ''}>128 kbps MP3</option>
-            </select>
-          </div>
-        </div>
-
-        <div class="settings-card">
-          <h3>Live Sync &amp; Radio</h3>
-          <div class="settings-row">
-            <div>
-              <div class="settings-label">Auto Library Sync</div>
-              <div class="settings-desc">Automatically detect new Soulseek / Navidrome downloads</div>
-            </div>
-            <select id="setting-sync" class="settings-select">
-              <option value="10"${Number(s.syncIntervalSec) === 10 ? ' selected' : ''}>Every 10s</option>
-              <option value="30"${Number(s.syncIntervalSec) === 30 ? ' selected' : ''}>Every 30s</option>
-              <option value="0"${Number(s.syncIntervalSec) === 0 ? ' selected' : ''}>Off</option>
-            </select>
-          </div>
-          <div class="settings-row">
-            <div>
-              <div class="settings-label">Live Radio Track Metadata</div>
-              <div class="settings-desc">Check live stations for current song &amp; artist</div>
-            </div>
-            <select id="setting-radiometa" class="settings-select">
-              <option value="12"${Number(s.radioMetaIntervalSec) === 12 ? ' selected' : ''}>Every 12s</option>
-              <option value="30"${Number(s.radioMetaIntervalSec) === 30 ? ' selected' : ''}>Every 30s</option>
-              <option value="0"${Number(s.radioMetaIntervalSec) === 0 ? ' selected' : ''}>Off</option>
-            </select>
-          </div>
-          <div class="settings-row" style="flex-direction:column;align-items:stretch;gap:8px">
-            <div>
-              <div class="settings-label">Audiobookshelf URL &amp; API Token</div>
-              <div class="settings-desc">Connect your Pi's Audiobookshelf (find token in ABS → Settings → Users → your user)</div>
-            </div>
-            <input type="url" id="setting-abs-url" class="radio-filter-input" placeholder="${escapeHtml(state.defaultAbsUrl || 'http://192.168.1.50:13378')}" value="${escapeHtml(s.absUrl || '')}" />
-            <div class="radio-dir-search-row" style="margin-bottom:0">
-              <input type="password" id="setting-abs-token" class="radio-filter-input" style="flex:1" placeholder="${state.hasDefaultAbsToken ? 'Configured in Docker (optional override)' : 'Paste Audiobookshelf API Token'}" value="${escapeHtml(s.absToken || '')}" />
-              <button type="button" id="setting-abs-save" class="btn-secondary" style="padding:7px 12px;font-size:12px">Save</button>
-            </div>
-          </div>
-          <div class="settings-row" style="flex-direction:column;align-items:stretch;gap:8px">
-            <div>
-              <div class="settings-label">Soulseek (slskd) URL</div>
-              <div class="settings-desc">Enables 1-click "Soulseek ↗" lookup from live radio tracks</div>
-            </div>
-            <div class="radio-dir-search-row" style="margin-bottom:0">
-              <input type="url" id="setting-slskd-url" class="radio-filter-input" style="flex:1" placeholder="${escapeHtml(state.defaultSlskdUrl || 'http://192.168.1.50:5030')}" value="${escapeHtml(s.slskdUrl || '')}" />
-              <button type="button" id="setting-slskd-save" class="btn-secondary" style="padding:7px 12px;font-size:12px">Save</button>
-            </div>
-          </div>
-          <div class="settings-row" style="flex-direction:column;align-items:stretch;gap:8px">
-            <div>
-              <div class="settings-label">Song ID — AudD API Token (Optional)</div>
-              <div class="settings-desc">Enables 1-tap "ID Song" audio fingerprinting on radio stations without ICY tags (free token at dashboard.audd.io)</div>
-            </div>
-            <div class="radio-dir-search-row" style="margin-bottom:0">
-              <input type="password" id="setting-audd-token" class="radio-filter-input" style="flex:1" placeholder="${state.hasDefaultAuddToken ? 'Configured in Docker (optional override)' : 'Paste AudD API Token (optional)'}" value="${escapeHtml(s.auddToken || '')}" />
-              <button type="button" id="setting-audd-save" class="btn-secondary" style="padding:7px 12px;font-size:12px">Save</button>
-            </div>
-          </div>
-        </div>
-
-        <div class="settings-card">
-          <h3>Podcasts</h3>
-          <div class="settings-row">
-            <div>
-              <div class="settings-label">Default Playback Speed</div>
-              <div class="settings-desc">Applied when starting any podcast episode</div>
-            </div>
-            <select id="setting-pod-speed" class="settings-select">
-              <option value="1"${Number(s.podcastSpeed || 1) === 1 ? ' selected' : ''}>1.0x</option>
-              <option value="1.25"${Number(s.podcastSpeed) === 1.25 ? ' selected' : ''}>1.25x</option>
-              <option value="1.5"${Number(s.podcastSpeed) === 1.5 ? ' selected' : ''}>1.5x</option>
-              <option value="1.75"${Number(s.podcastSpeed) === 1.75 ? ' selected' : ''}>1.75x</option>
-              <option value="2"${Number(s.podcastSpeed) === 2 ? ' selected' : ''}>2.0x</option>
-            </select>
-          </div>
-          <div class="settings-row">
-            <div>
-              <div class="settings-label">Skip Back / Forward</div>
-              <div class="settings-desc">Seconds jumped by Prev / Next &amp; CarPlay controls</div>
-            </div>
-            <div style="display:flex;gap:6px">
-              <select id="setting-pod-back" class="settings-select" title="Skip Back">
-                <option value="10"${Number(s.podcastSkipBack) === 10 ? ' selected' : ''}>-10s</option>
-                <option value="15"${Number(s.podcastSkipBack || 15) === 15 ? ' selected' : ''}>-15s</option>
-                <option value="30"${Number(s.podcastSkipBack) === 30 ? ' selected' : ''}>-30s</option>
-              </select>
-              <select id="setting-pod-fwd" class="settings-select" title="Skip Forward">
-                <option value="15"${Number(s.podcastSkipFwd) === 15 ? ' selected' : ''}>+15s</option>
-                <option value="30"${Number(s.podcastSkipFwd || 30) === 30 ? ' selected' : ''}>+30s</option>
-                <option value="45"${Number(s.podcastSkipFwd) === 45 ? ' selected' : ''}>+45s</option>
-              </select>
-            </div>
-          </div>
-          <div class="settings-row">
-            <div>
-              <div class="settings-label">Show Continue Listening on Home</div>
-              <div class="settings-desc">Display unfinished podcast episodes on Home</div>
-            </div>
-            <select id="setting-pod-home" class="settings-select">
-              <option value="true"${s.showPodcastsOnHome !== false ? ' selected' : ''}>Shown</option>
-              <option value="false"${s.showPodcastsOnHome === false ? ' selected' : ''}>Hidden</option>
-            </select>
-          </div>
-          <div class="settings-row">
-            <div>
-              <div class="settings-label">OPML Subscriptions</div>
-              <div class="settings-desc">Import from or export to Apple Podcasts, Overcast, Pocket Casts</div>
-            </div>
-            <div style="display:flex;gap:6px">
-              <input type="file" id="opml-file-input" accept=".opml,.xml" class="hidden" />
-              <button id="setting-opml-import" class="btn-ghost-sm">Import</button>
-              <button id="setting-opml-export" class="btn-ghost-sm">Export</button>
-            </div>
-          </div>
-        </div>
-
-        <div class="settings-card">
-          <h3>Offline &amp; Storage (This Device)</h3>
+        <div class="settings-card" id="set-sec-storage">
+          <h3>💾 Offline &amp; Storage (This Device)</h3>
           <div class="storage-meter-wrap">
+            <div class="storage-hero-head">
+              <span id="storage-used-big" class="storage-hero-used">0 MB Used</span>
+              <span id="storage-avail-big" class="storage-hero-avail">Calculating...</span>
+            </div>
             <div class="storage-bar-track">
               <div id="storage-bar-music" class="storage-bar-music" style="width:0%"></div>
               <div id="storage-bar-pod" class="storage-bar-pod" style="width:0%"></div>
               <div id="storage-bar-book" class="storage-bar-book" style="width:0%"></div>
             </div>
-            <div class="storage-stats-row">
-              <span id="storage-summary-text">Calculating...</span>
+            <div class="storage-legend-grid" id="storage-legend-grid"></div>
+            <div class="storage-sub-bar-wrap" id="storage-book-subbar">
+              <div class="storage-sub-bar-head">
+                <span>📖 Audiobooks Budget</span>
+                <span id="storage-book-quota-text">0 MB</span>
+              </div>
+              <div class="storage-sub-track">
+                <div id="storage-sub-book-fill" class="storage-bar-book" style="height:100%;width:0%"></div>
+              </div>
+            </div>
+            <div class="storage-stats-row" style="margin-top:8px">
+              <span id="storage-summary-text" style="display:none"></span>
               <span id="storage-quota-text"></span>
             </div>
           </div>
@@ -3580,8 +3520,8 @@
             </select>
           </div>
           <div class="settings-actions">
-            <button id="settings-play-offline" class="btn-primary" style="padding:7px 13px;font-size:12px">Play Offline Music</button>
-            <button id="settings-clear-books" class="btn-ghost-sm">Clear Audiobooks</button>
+            <button id="settings-play-offline" class="btn-primary" style="padding:8px 14px;font-size:12px">Play Offline Music</button>
+            <button id="settings-clear-books" class="btn-ghost-sm">Clear Books</button>
             <button id="settings-clear-pods" class="btn-ghost-sm">Clear Podcasts</button>
             <button id="settings-clear-music" class="btn-ghost-sm">Clear Music</button>
             <button id="settings-clear-offline" class="btn-ghost-sm">Clear All</button>
@@ -3589,8 +3529,158 @@
           <div id="cached-items-wrap"></div>
         </div>
 
-        <div class="settings-card">
-          <h3>Interface &amp; Data</h3>
+        <div class="settings-card" id="set-sec-server">
+          <h3>🔌 Server &amp; Connection</h3>
+          <div class="settings-row">
+            <div>
+              <div class="settings-label">Navidrome Server</div>
+              <div class="settings-desc">${escapeHtml(serverLabel)}</div>
+            </div>
+            <span id="settings-conn-pill" class="status-pill">Checking...</span>
+          </div>
+          <div class="settings-row">
+            <div>
+              <div class="settings-label">Signed-in User</div>
+              <div class="settings-desc">${escapeHtml(state.auth?.username || 'Unknown')}</div>
+            </div>
+          </div>
+          <div class="settings-actions">
+            <button id="settings-scan-btn" class="btn-primary" style="padding:9px 16px;font-size:13px">Scan Library Now</button>
+            <button id="settings-signout-btn" class="btn-secondary" style="padding:9px 16px;font-size:13px">Sign Out</button>
+          </div>
+        </div>
+
+        <div class="settings-card" id="set-sec-audio">
+          <h3>🎵 Audio &amp; Streaming</h3>
+          <div class="settings-row">
+            <div>
+              <div class="settings-label">Streaming Quality</div>
+              <div class="settings-desc">Lower bitrates save bandwidth on cellular or travel Wi-Fi</div>
+            </div>
+            <select id="setting-bitrate" class="settings-select">
+              <option value="0"${String(s.maxBitRate) === '0' ? ' selected' : ''}>Original (Lossless)</option>
+              <option value="320"${String(s.maxBitRate) === '320' ? ' selected' : ''}>320 kbps MP3</option>
+              <option value="192"${String(s.maxBitRate) === '192' ? ' selected' : ''}>192 kbps MP3</option>
+              <option value="128"${String(s.maxBitRate) === '128' ? ' selected' : ''}>128 kbps MP3</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="settings-card" id="set-sec-radio">
+          <h3>📻 Live Sync, Radio &amp; Integrations</h3>
+          <div class="settings-row">
+            <div>
+              <div class="settings-label">Auto Library Sync</div>
+              <div class="settings-desc">Automatically detect new Soulseek / Navidrome downloads</div>
+            </div>
+            <select id="setting-sync" class="settings-select">
+              <option value="10"${Number(s.syncIntervalSec) === 10 ? ' selected' : ''}>Every 10s</option>
+              <option value="30"${Number(s.syncIntervalSec) === 30 ? ' selected' : ''}>Every 30s</option>
+              <option value="0"${Number(s.syncIntervalSec) === 0 ? ' selected' : ''}>Off</option>
+            </select>
+          </div>
+          <div class="settings-row">
+            <div>
+              <div class="settings-label">Live Radio Track Metadata</div>
+              <div class="settings-desc">Check live stations for current song &amp; artist</div>
+            </div>
+            <select id="setting-radiometa" class="settings-select">
+              <option value="12"${Number(s.radioMetaIntervalSec) === 12 ? ' selected' : ''}>Every 12s</option>
+              <option value="30"${Number(s.radioMetaIntervalSec) === 30 ? ' selected' : ''}>Every 30s</option>
+              <option value="0"${Number(s.radioMetaIntervalSec) === 0 ? ' selected' : ''}>Off</option>
+            </select>
+          </div>
+          <div class="settings-row" style="flex-direction:column;align-items:stretch;gap:8px">
+            <div>
+              <div class="settings-label">Audiobookshelf URL &amp; API Token</div>
+              <div class="settings-desc">Connect your Pi's Audiobookshelf (find token in ABS → Settings → Users → your user)</div>
+            </div>
+            <input type="url" id="setting-abs-url" class="radio-filter-input" placeholder="${escapeHtml(state.defaultAbsUrl || 'http://192.168.1.50:13378')}" value="${escapeHtml(s.absUrl || '')}" />
+            <div class="radio-dir-search-row" style="margin-bottom:0">
+              <input type="password" id="setting-abs-token" class="radio-filter-input" style="flex:1" placeholder="${state.hasDefaultAbsToken ? 'Configured in Docker (optional override)' : 'Paste Audiobookshelf API Token'}" value="${escapeHtml(s.absToken || '')}" />
+              <button type="button" id="setting-abs-save" class="btn-secondary" style="padding:7px 12px;font-size:12px">Save</button>
+            </div>
+          </div>
+          <div class="settings-row" style="flex-direction:column;align-items:stretch;gap:8px">
+            <div>
+              <div class="settings-label">Soulseek (slskd) URL</div>
+              <div class="settings-desc">Enables 1-click "Soulseek ↗" lookup from live radio tracks</div>
+            </div>
+            <div class="radio-dir-search-row" style="margin-bottom:0">
+              <input type="url" id="setting-slskd-url" class="radio-filter-input" style="flex:1" placeholder="${escapeHtml(state.defaultSlskdUrl || 'http://192.168.1.50:5030')}" value="${escapeHtml(s.slskdUrl || '')}" />
+              <button type="button" id="setting-slskd-save" class="btn-secondary" style="padding:7px 12px;font-size:12px">Save</button>
+            </div>
+          </div>
+          <div class="settings-row" style="flex-direction:column;align-items:stretch;gap:8px">
+            <div>
+              <div class="settings-label">Song ID — AudD API Token (Optional)</div>
+              <div class="settings-desc">Enables 1-tap "ID Song" audio fingerprinting on radio stations without ICY tags (free token at dashboard.audd.io)</div>
+            </div>
+            <div class="radio-dir-search-row" style="margin-bottom:0">
+              <input type="password" id="setting-audd-token" class="radio-filter-input" style="flex:1" placeholder="${state.hasDefaultAuddToken ? 'Configured in Docker (optional override)' : 'Paste AudD API Token (optional)'}" value="${escapeHtml(s.auddToken || '')}" />
+              <button type="button" id="setting-audd-save" class="btn-secondary" style="padding:7px 12px;font-size:12px">Save</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="settings-card" id="set-sec-podcasts">
+          <h3>🎙️ Podcasts</h3>
+          <div class="settings-row">
+            <div>
+              <div class="settings-label">Default Playback Speed</div>
+              <div class="settings-desc">Applied when starting any podcast episode</div>
+            </div>
+            <select id="setting-pod-speed" class="settings-select">
+              <option value="1"${Number(s.podcastSpeed || 1) === 1 ? ' selected' : ''}>1.0x</option>
+              <option value="1.25"${Number(s.podcastSpeed) === 1.25 ? ' selected' : ''}>1.25x</option>
+              <option value="1.5"${Number(s.podcastSpeed) === 1.5 ? ' selected' : ''}>1.5x</option>
+              <option value="1.75"${Number(s.podcastSpeed) === 1.75 ? ' selected' : ''}>1.75x</option>
+              <option value="2"${Number(s.podcastSpeed) === 2 ? ' selected' : ''}>2.0x</option>
+            </select>
+          </div>
+          <div class="settings-row">
+            <div>
+              <div class="settings-label">Skip Back / Forward</div>
+              <div class="settings-desc">Seconds jumped by Prev / Next &amp; CarPlay controls</div>
+            </div>
+            <div style="display:flex;gap:6px">
+              <select id="setting-pod-back" class="settings-select" title="Skip Back">
+                <option value="10"${Number(s.podcastSkipBack) === 10 ? ' selected' : ''}>-10s</option>
+                <option value="15"${Number(s.podcastSkipBack || 15) === 15 ? ' selected' : ''}>-15s</option>
+                <option value="30"${Number(s.podcastSkipBack) === 30 ? ' selected' : ''}>-30s</option>
+              </select>
+              <select id="setting-pod-fwd" class="settings-select" title="Skip Forward">
+                <option value="15"${Number(s.podcastSkipFwd) === 15 ? ' selected' : ''}>+15s</option>
+                <option value="30"${Number(s.podcastSkipFwd || 30) === 30 ? ' selected' : ''}>+30s</option>
+                <option value="45"${Number(s.podcastSkipFwd) === 45 ? ' selected' : ''}>+45s</option>
+              </select>
+            </div>
+          </div>
+          <div class="settings-row">
+            <div>
+              <div class="settings-label">Show Continue Listening on Home</div>
+              <div class="settings-desc">Display unfinished podcast episodes on Home</div>
+            </div>
+            <select id="setting-pod-home" class="settings-select">
+              <option value="true"${s.showPodcastsOnHome !== false ? ' selected' : ''}>Shown</option>
+              <option value="false"${s.showPodcastsOnHome === false ? ' selected' : ''}>Hidden</option>
+            </select>
+          </div>
+          <div class="settings-row">
+            <div>
+              <div class="settings-label">OPML Subscriptions</div>
+              <div class="settings-desc">Import from or export to Apple Podcasts, Overcast, Pocket Casts</div>
+            </div>
+            <div style="display:flex;gap:6px">
+              <input type="file" id="opml-file-input" accept=".opml,.xml" class="hidden" />
+              <button id="setting-opml-import" class="btn-ghost-sm">Import</button>
+              <button id="setting-opml-export" class="btn-ghost-sm">Export</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="settings-card" id="set-sec-ui">
+          <h3>🎨 Interface &amp; Data</h3>
           <div class="settings-row">
             <div>
               <div class="settings-label">Text &amp; UI Size (This Device)</div>
@@ -3784,33 +3874,82 @@
       showToast('Home layout updated');
     });
 
-    // Populate Offline Storage meter + cached items list
+    // Quick-jump section pills for effortless mobile navigation
+    document.querySelectorAll('#settings-jump-bar .settings-jump-pill').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('#settings-jump-bar .settings-jump-pill').forEach((b) => b.classList.remove('active'));
+        btn.classList.add('active');
+        const target = $(btn.dataset.sjump);
+        if (target) target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      });
+    });
+
+    // Populate Offline Storage meter + color-coded Used vs Available breakdown
     const stats = getOfflineBreakdown();
     const capMB = Number(state.settings?.offlineCapMB ?? 500);
     const capBytes = capMB > 0 ? capMB * 1024 * 1024 : 0;
-    const summaryEl = $('storage-summary-text');
+    const booksCapMB = Number(state.settings?.offlineBooksCapMB ?? 2048);
+    const booksCapBytes = booksCapMB > 0 ? booksCapMB * 1024 * 1024 : 0;
     const quotaEl = $('storage-quota-text');
-    if (summaryEl) {
-      summaryEl.textContent = `Music: ${stats.songCount} (${formatMB(stats.songBytes)}) • Podcasts: ${stats.podCount} (${formatMB(stats.podBytes)}) • Audiobooks: ${stats.bookCount} (${formatMB(stats.bookBytes)})`;
-    }
+    const usedBigEl = $('storage-used-big');
+    const availBigEl = $('storage-avail-big');
+    const legendEl = $('storage-legend-grid');
+
+    if (usedBigEl) usedBigEl.textContent = `${formatMB(stats.totalBytes)} Used`;
     if (capBytes > 0) {
       const mPct = Math.min(100, (stats.songBytes / capBytes) * 100);
       const pPct = Math.min(100 - mPct, (stats.podBytes / capBytes) * 100);
       const bPct = Math.min(100 - mPct - pPct, (stats.bookBytes / capBytes) * 100);
       const nearCap = stats.totalBytes / capBytes >= 0.85;
+      const availBytes = Math.max(0, capBytes - stats.totalBytes);
+      const capLabel = capMB >= 1024 ? `${(capMB / 1024).toFixed(0)} GB` : `${capMB} MB`;
       $('storage-bar-music').style.width = `${mPct.toFixed(1)}%`;
       $('storage-bar-pod').style.width = `${pPct.toFixed(1)}%`;
       if ($('storage-bar-book')) $('storage-bar-book').style.width = `${bPct.toFixed(1)}%`;
       $('storage-bar-music').classList.toggle('storage-bar-warn', nearCap);
-      if (quotaEl) quotaEl.textContent = `${formatMB(stats.totalBytes)} / ${capMB >= 1024 ? `${(capMB / 1024).toFixed(0)} GB` : `${capMB} MB`} cap`;
-    } else if (quotaEl) {
-      quotaEl.textContent = `${formatMB(stats.totalBytes)} used (Unlimited)`;
+      if (availBigEl) availBigEl.textContent = `${formatMB(availBytes)} Available (of ${capLabel})`;
+      if (legendEl) {
+        legendEl.innerHTML = `
+          <div class="storage-legend-pill"><span class="storage-legend-left"><span class="storage-dot music"></span>Music (${stats.songCount})</span><span class="storage-legend-val">${formatMB(stats.songBytes)}</span></div>
+          <div class="storage-legend-pill"><span class="storage-legend-left"><span class="storage-dot pod"></span>Podcasts (${stats.podCount})</span><span class="storage-legend-val">${formatMB(stats.podBytes)}</span></div>
+          <div class="storage-legend-pill"><span class="storage-legend-left"><span class="storage-dot book"></span>Books (${stats.bookCount})</span><span class="storage-legend-val">${formatMB(stats.bookBytes)}</span></div>
+          <div class="storage-legend-pill"><span class="storage-legend-left"><span class="storage-dot avail"></span>Available</span><span class="storage-legend-val" style="color:var(--accent-bright)">${formatMB(availBytes)}</span></div>
+        `;
+      }
+      if (quotaEl) quotaEl.textContent = `Cap: ${capLabel}`;
+    } else {
+      if (availBigEl) availBigEl.textContent = 'Unlimited Cap';
+      if (legendEl) {
+        legendEl.innerHTML = `
+          <div class="storage-legend-pill"><span class="storage-legend-left"><span class="storage-dot music"></span>Music (${stats.songCount})</span><span class="storage-legend-val">${formatMB(stats.songBytes)}</span></div>
+          <div class="storage-legend-pill"><span class="storage-legend-left"><span class="storage-dot pod"></span>Podcasts (${stats.podCount})</span><span class="storage-legend-val">${formatMB(stats.podBytes)}</span></div>
+          <div class="storage-legend-pill"><span class="storage-legend-left"><span class="storage-dot book"></span>Books (${stats.bookCount})</span><span class="storage-legend-val">${formatMB(stats.bookBytes)}</span></div>
+          <div class="storage-legend-pill"><span class="storage-legend-left"><span class="storage-dot avail"></span>Cap</span><span class="storage-legend-val">Unlimited</span></div>
+        `;
+      }
+      if (quotaEl) quotaEl.textContent = `${formatMB(stats.totalBytes)} used`;
     }
+
+    const bookQuotaEl = $('storage-book-quota-text');
+    const bookFillEl = $('storage-sub-book-fill');
+    if (bookQuotaEl && bookFillEl) {
+      if (booksCapBytes > 0) {
+        const bPct2 = Math.min(100, (stats.bookBytes / booksCapBytes) * 100);
+        const bAvail = Math.max(0, booksCapBytes - stats.bookBytes);
+        const bCapLabel = booksCapMB >= 1024 ? `${(booksCapMB / 1024).toFixed(0)} GB` : `${booksCapMB} MB`;
+        bookFillEl.style.width = `${bPct2.toFixed(1)}%`;
+        bookQuotaEl.textContent = `${formatMB(stats.bookBytes)} used • ${formatMB(bAvail)} left (of ${bCapLabel})`;
+      } else {
+        bookFillEl.style.width = stats.bookBytes > 0 ? '25%' : '0%';
+        bookQuotaEl.textContent = `${formatMB(stats.bookBytes)} used (Unlimited)`;
+      }
+    }
+
     if (navigator.storage?.estimate) {
       navigator.storage.estimate().then((est) => {
         if (est?.quota && quotaEl) {
           const avail = formatMB(Math.max(0, est.quota - (est.usage || 0)));
-          quotaEl.textContent += ` • ${avail} free on device`;
+          quotaEl.textContent += ` • Browser space free: ${avail}`;
         }
       }).catch(() => {});
     }
@@ -5553,6 +5692,7 @@
             <div class="detail-sub">${escapeHtml([book.author, book.totalTime, `${chapters.length} chapters`].filter(Boolean).join(' • '))}</div>
             <div class="detail-actions">
               ${chapters.length ? '<button id="lv-play-first" class="btn-primary">Play Chapter 1</button>' : ''}
+              ${chapters.length ? '<button id="lv-save-all" class="btn-secondary">↓ Save Book Offline</button>' : ''}
             </div>
           </div>
         </div>
@@ -5560,6 +5700,18 @@
       `;
       if (chapters.length) {
         $('lv-play-first').addEventListener('click', () => playPodcastEpisode(chapters[0], showObj));
+        $('lv-save-all')?.addEventListener('click', async (e) => {
+          const btn = e.currentTarget;
+          btn.disabled = true;
+          let saved = 0;
+          for (let i = 0; i < chapters.length; i++) {
+            btn.textContent = `Saving ${i + 1}/${chapters.length}...`;
+            await cachePodcastEpisodeOffline(chapters[i], showObj);
+            if (state.offlineSongs[`pod:${chapters[i].audioUrl}`]) saved += 1;
+          }
+          btn.disabled = false;
+          btn.textContent = saved ? `✓ Saved (${saved}/${chapters.length} ch)` : '↓ Save Book Offline';
+        });
       }
       const list = $('lv-ch-list');
       chapters.forEach((ch) => {
