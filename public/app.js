@@ -5428,6 +5428,7 @@
       <div class="section-header">
         <h2>Your Audiobooks</h2>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button id="ab-scan-btn" class="btn-secondary" style="padding:8px 13px;font-size:12px">↻ Scan Books</button>
           <button id="ab-slsk-btn" class="btn-secondary" style="padding:8px 13px;font-size:12px">Find on Soulseek</button>
           <button id="ab-settings-btn" class="btn-ghost-sm">Connect ABS</button>
         </div>
@@ -5446,6 +5447,24 @@
       </section>
     `;
 
+    $('ab-scan-btn')?.addEventListener('click', async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      btn.textContent = 'Scanning...';
+      try {
+        const res = await fetch('/api/audiobooks/scan', { method: 'POST', headers: getAbsHeaders() }).then((r) => r.json());
+        if (res.error) throw new Error(res.error);
+        showToast('Audiobookshelf scan started — refreshing in 4s...');
+        setTimeout(() => {
+          if (state.view === 'audiobooks') renderAudiobooks();
+        }, 4000);
+      } catch (err) {
+        showToast(`Scan failed: ${err.message}`);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '↻ Scan Books';
+      }
+    });
     $('ab-settings-btn').addEventListener('click', () => navigate('settings'));
     $('ab-slsk-btn').addEventListener('click', () => {
       const q = prompt('Search Audiobooks on Soulseek (Author + Book Title):');

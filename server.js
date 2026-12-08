@@ -1076,6 +1076,85 @@ async function enqueueSlskdDownload(baseUrl, username, filename, size) {
   return { queued: true };
 }
 
+async function fetchSlskdDownloads(baseUrl) {
+  const base = String(baseUrl || DEFAULT_SLSKD_URL || '').trim().replace(/\/+$/, '');
+  if (!base) return [];
+  const headers = await getSlskdAuthHeaders(base);
+  if (!headers) return [];
+  const parsed = new URL(`${base}/api/v0/transfers/downloads`);
+  const client = parsed.protocol === 'https:' ? https : http;
+  return new Promise((resolve, reject) => {
+    const req = client.request(
+      parsed,
+      { method: 'GET', headers: { Accept: 'application/json', ...headers } },
+      (res) => {
+        let raw = '';
+        res.on('data', (c) => (raw += c.toString('utf8')));
+        res.on('end', () => {
+          if (res.statusCode < 200 || res.statusCode >= 300) return reject(new Error(`HTTP ${res.statusCode}`));
+          try {
+            resolve(raw ? JSON.parse(raw) : []);
+          } catch {
+            resolve([]);
+          }
+        });
+      }
+    );
+    req.setTimeout(6000, () => {
+      req.destroy();
+      reject(new Error('Request timed out'));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+async function triggerAbsLibraryScan(absUrl, absToken) {
+  if (!absUrl || !absToken) throw new Error('Audiobookshelf not configured');
+  const libsRes = await absRequestJson('GET', `${absUrl}/api/libraries`, absToken);
+  const bookLibs = (libsRes.libraries || []).filter((l) => l.mediaType === 'book');
+  let scanned = 0;
+  for (const lib of bookLibs) {
+    await absRequestJson('POST', `${absUrl}/api/libraries/${encodeURIComponent(lib.id)}/scan`, absToken, {});
+    scanned += 1;
+  }
+  return { ok: true, scanned };
+}
+
+// Background slskd watcher: automatically triggers Audiobookshelf scan when new audiobook downloads finish
+const seenCompletedSlskdIds = new Set();
+let slskdWatcherInitialized = false;
+async function pollSlskdCompletedDownloads() {
+  if (!DEFAULT_SLSKD_URL || !DEFAULT_ABS_URL || !DEFAULT_ABS_TOKEN) return;
+  try {
+    const users = await fetchSlskdDownloads(DEFAULT_SLSKD_URL);
+    let newBookCompleted = false;
+    for (const u of Array.isArray(users) ? users : []) {
+      for (const dir of u.directories || []) {
+        for (const f of dir.files || []) {
+          const stateStr = String(f.state || '');
+          if (!/Completed/i.test(stateStr) || /Errored|Cancelled|Rejected/i.test(stateStr)) continue;
+          const id = `${u.username}:${f.filename}`;
+          if (seenCompletedSlskdIds.has(id)) continue;
+          seenCompletedSlskdIds.add(id);
+          if (slskdWatcherInitialized) {
+            const fn = String(f.filename || '');
+            const isBook = /\.(m4b|opus|mp3|m4a)$/i.test(fn) && (/audiobook|book|\.m4b$/i.test(fn) || Number(f.size || 0) > 25 * 1024 * 1024);
+            if (isBook) newBookCompleted = true;
+          }
+        }
+      }
+    }
+    slskdWatcherInitialized = true;
+    if (newBookCompleted) {
+      await triggerAbsLibraryScan(DEFAULT_ABS_URL, DEFAULT_ABS_TOKEN);
+      console.log('[Naviffy] Auto-triggered Audiobookshelf scan after Soulseek download completed');
+    }
+  } catch {
+    // ignore transient poll errors
+  }
+}
+
 async function fetchLyrics(artist, title, album = '', duration = 0) {
   const rawA = String(artist || '').trim();
   const rawT = String(title || '').trim();
@@ -1974,6 +2053,17 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
+  if (pathname === '/api/audiobooks/scan' && req.method === 'POST') {
+    const { absUrl, absToken } = getAbsConfig(req, urlObj);
+    if (!absUrl || !absToken) return sendJson(res, 400, { error: 'Audiobookshelf not configured' });
+    try {
+      const result = await triggerAbsLibraryScan(absUrl, absToken);
+      return sendJson(res, 200, result);
+    } catch (err) {
+      return sendJson(res, 502, { error: err.message });
+    }
+  }
+
   if (pathname === '/api/audiobooks/library' && req.method === 'GET') {
     const { absUrl, absToken } = getAbsConfig(req, urlObj);
     if (!absUrl || !absToken) {
@@ -2102,5 +2192,10 @@ server.listen(PORT, '0.0.0.0', () => {
   console.log(`Naviffy listening on http://0.0.0.0:${PORT}`);
   if (DEFAULT_NAVIDROME_URL) {
     console.log(`Default Navidrome upstream: ${DEFAULT_NAVIDROME_URL}`);
+  }
+  if (DEFAULT_SLSKD_URL && DEFAULT_ABS_URL && DEFAULT_ABS_TOKEN) {
+    pollSlskdCompletedDownloads();
+    setInterval(pollSlskdCompletedDownloads, 30 * 1000);
+    console.log('Soulseek -> Audiobookshelf auto-scan watcher enabled (30s interval)');
   }
 });
