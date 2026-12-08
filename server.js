@@ -15,6 +15,7 @@ const SLSKD_PASSWORD = process.env.SLSKD_PASSWORD || '';
 const SLSKD_API_KEY = process.env.SLSKD_API_KEY || '';
 const DEFAULT_ABS_URL = (process.env.ABS_URL || '').replace(/\/+$/, '');
 const DEFAULT_ABS_TOKEN = process.env.ABS_TOKEN || '';
+const DEFAULT_AUDD_TOKEN = process.env.AUDD_API_TOKEN || '';
 const ALLOW_PRIVATE_PROXY = String(process.env.ALLOW_PRIVATE_PROXY || '').toLowerCase() === 'true';
 const artworkCache = new Map();
 
@@ -655,6 +656,202 @@ function probeRadioStream(targetUrl, redirectsLeft = 5) {
   });
 }
 
+function sampleRadioAudioClip(targetUrl, redirectsLeft = 6, maxBytes = 160 * 1024, maxDurationMs = 5500) {
+  return new Promise((resolve, reject) => {
+    const check = validateExternalUrl(targetUrl);
+    if (!check.ok) return reject(new Error(check.error));
+    const parsed = check.parsed;
+    const client = parsed.protocol === 'https:' ? https : http;
+    let settled = false;
+    const finish = (val, isErr = false) => {
+      if (settled) return;
+      settled = true;
+      if (isErr) reject(val);
+      else resolve(val);
+    };
+
+    const req = client.request(
+      parsed,
+      {
+        method: 'GET',
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+          Accept: '*/*'
+        }
+      },
+      (res) => {
+        if (
+          [301, 302, 303, 307, 308].includes(res.statusCode) &&
+          res.headers.location &&
+          redirectsLeft > 0
+        ) {
+          const nextUrl = new URL(res.headers.location, parsed).toString();
+          res.resume();
+          return resolve(sampleRadioAudioClip(nextUrl, redirectsLeft - 1, maxBytes, maxDurationMs));
+        }
+
+        if (res.statusCode < 200 || res.statusCode >= 300) {
+          res.resume();
+          return finish(new Error(`Stream returned HTTP ${res.statusCode}`), true);
+        }
+
+        const ct = String(res.headers['content-type'] || '').toLowerCase();
+        const isHls = /\.m3u8(\?|$)/i.test(targetUrl) || ct.includes('mpegurl') || ct.includes('vnd.apple.mpegurl');
+        const isPlaylist =
+          redirectsLeft > 0 &&
+          (/\.(pls|m3u)(\?|$)/i.test(targetUrl) || ct.includes('scpls') || ct.includes('application/pls'));
+
+        if (isHls || isPlaylist) {
+          let body = '';
+          res.on('data', (c) => {
+            body += c.toString('utf8');
+            if (body.length > 256 * 1024) req.destroy();
+          });
+          res.on('end', () => {
+            if (/#EXT-X-/i.test(body) || isHls) {
+              const lines = body
+                .split(/\r?\n/)
+                .map((l) => l.trim())
+                .filter((l) => l && !l.startsWith('#'));
+              const pick = lines[lines.length - 1];
+              if (!pick) return finish(new Error('Empty HLS playlist'), true);
+              const nextUrl = new URL(pick, parsed).toString();
+              return resolve(sampleRadioAudioClip(nextUrl, redirectsLeft - 1, maxBytes, maxDurationMs));
+            }
+            const inner = extractStreamUrlFromPlaylist(body);
+            if (inner && inner !== targetUrl && redirectsLeft > 0) {
+              return resolve(sampleRadioAudioClip(inner, redirectsLeft - 1, maxBytes, maxDurationMs));
+            }
+            finish(new Error('Could not unwrap playlist stream'), true);
+          });
+          res.on('error', (err) => finish(err, true));
+          return;
+        }
+
+        const chunks = [];
+        let total = 0;
+        const stopTimer = setTimeout(() => {
+          req.destroy();
+          if (total >= 8192) finish({ buffer: Buffer.concat(chunks, total), contentType: ct || 'audio/mpeg' });
+          else finish(new Error('Not enough audio received to identify'), true);
+        }, maxDurationMs);
+
+        res.on('data', (chunk) => {
+          chunks.push(chunk);
+          total += chunk.length;
+          if (total >= maxBytes) {
+            clearTimeout(stopTimer);
+            req.destroy();
+            finish({ buffer: Buffer.concat(chunks, total), contentType: ct || 'audio/mpeg' });
+          }
+        });
+        res.on('end', () => {
+          clearTimeout(stopTimer);
+          if (total >= 8192) finish({ buffer: Buffer.concat(chunks, total), contentType: ct || 'audio/mpeg' });
+          else finish(new Error('Stream ended before sample completed'), true);
+        });
+        res.on('error', (err) => {
+          clearTimeout(stopTimer);
+          if (total >= 8192) finish({ buffer: Buffer.concat(chunks, total), contentType: ct || 'audio/mpeg' });
+          else finish(err, true);
+        });
+      }
+    );
+
+    req.setTimeout(maxDurationMs + 3000, () => {
+      req.destroy();
+      finish(new Error('Timed out sampling radio stream'), true);
+    });
+    req.on('error', (err) => finish(err, true));
+    req.end();
+  });
+}
+
+function postMultipartAudD(buffer, filename, contentType, apiToken) {
+  return new Promise((resolve, reject) => {
+    const boundary = `----NaviffyBoundary${crypto.randomBytes(8).toString('hex')}`;
+    const parts = [];
+    const addField = (name, value) => {
+      parts.push(
+        Buffer.from(
+          `--${boundary}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${value}\r\n`,
+          'utf8'
+        )
+      );
+    };
+    addField('api_token', apiToken);
+    addField('return', 'apple_music,spotify');
+    parts.push(
+      Buffer.from(
+        `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${filename}"\r\nContent-Type: ${contentType}\r\n\r\n`,
+        'utf8'
+      )
+    );
+    parts.push(buffer);
+    parts.push(Buffer.from(`\r\n--${boundary}--\r\n`, 'utf8'));
+    const body = Buffer.concat(parts);
+
+    const req = https.request(
+      'https://api.audd.io/',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': `multipart/form-data; boundary=${boundary}`,
+          'Content-Length': body.length,
+          Accept: 'application/json',
+          'User-Agent': 'Naviffy/1.0'
+        }
+      },
+      (res) => {
+        let raw = '';
+        res.on('data', (c) => (raw += c.toString('utf8')));
+        res.on('end', () => {
+          try {
+            resolve(JSON.parse(raw));
+          } catch {
+            reject(new Error(`Invalid AudD response (HTTP ${res.statusCode})`));
+          }
+        });
+      }
+    );
+    req.setTimeout(12000, () => {
+      req.destroy();
+      reject(new Error('Song ID service timed out'));
+    });
+    req.on('error', reject);
+    req.write(body);
+    req.end();
+  });
+}
+
+async function identifyRadioTrack(streamUrl, apiToken) {
+  const sample = await sampleRadioAudioClip(streamUrl);
+  const ext = sample.contentType.includes('aac') ? 'aac' : sample.contentType.includes('mp4') ? 'm4a' : 'mp3';
+  const resp = await postMultipartAudD(sample.buffer, `clip.${ext}`, sample.contentType, apiToken);
+  if (resp?.status === 'error') {
+    const errMsg = resp.error?.error_message || 'AudD recognition error';
+    return { matched: false, error: errMsg, needsToken: /limit|token|authorization/i.test(errMsg) };
+  }
+  const r = resp?.result;
+  if (!r || !r.title) {
+    return { matched: false, error: 'No song recognized (could be talking, ads, or quiet intro)' };
+  }
+  const artworkUrl =
+    r.apple_music?.artwork?.url?.replace('{w}', '600').replace('{h}', '600') ||
+    r.spotify?.album?.images?.[0]?.url ||
+    null;
+  return {
+    matched: true,
+    title: String(r.title).trim(),
+    artist: String(r.artist || '').trim() || null,
+    album: String(r.album || '').trim() || null,
+    releaseDate: r.release_date || null,
+    raw: r.artist ? `${r.artist} - ${r.title}` : r.title,
+    artworkUrl
+  };
+}
+
 function cleanMetaPiece(str) {
   return String(str || '')
     .replace(/\s*[\(\[\{][^)\]\}]*[\)\]\}]\s*/g, ' ') // strip (Remastered), [Live], etc.
@@ -1265,7 +1462,8 @@ const server = http.createServer(async (req, res) => {
       defaultServerLabel: DEFAULT_NAVIDROME_URL ? 'Server Configured' : '',
       defaultSlskdUrl: DEFAULT_SLSKD_URL || '',
       defaultAbsUrl: DEFAULT_ABS_URL || '',
-      hasDefaultAbsToken: Boolean(DEFAULT_ABS_TOKEN)
+      hasDefaultAbsToken: Boolean(DEFAULT_ABS_TOKEN),
+      hasDefaultAuddToken: Boolean(DEFAULT_AUDD_TOKEN)
     });
   }
 
@@ -1346,6 +1544,22 @@ const server = http.createServer(async (req, res) => {
     if (!check.ok) return sendJson(res, 403, { error: check.error });
     const info = await probeRadioStream(streamUrl);
     return sendJson(res, 200, info);
+  }
+
+  // Identify currently playing song on a live radio stream via AudD audio fingerprinting
+  if (pathname === '/api/radio-identify' && req.method === 'POST') {
+    try {
+      const body = await readJsonBody(req);
+      const streamUrl = String(body.streamUrl || '').trim();
+      const apiToken = String(body.apiToken || DEFAULT_AUDD_TOKEN || 'test').trim();
+      if (!streamUrl) return sendJson(res, 400, { error: 'Missing streamUrl' });
+      const check = validateExternalUrl(streamUrl);
+      if (!check.ok) return sendJson(res, 403, { error: check.error });
+      const result = await identifyRadioTrack(streamUrl, apiToken);
+      return sendJson(res, 200, result);
+    } catch (err) {
+      return sendJson(res, 502, { matched: false, error: err.message });
+    }
   }
 
   // Lookup album artwork for live radio tracks (via iTunes Search API)

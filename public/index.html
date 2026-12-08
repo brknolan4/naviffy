@@ -163,6 +163,9 @@
         <button id="player-star-btn" class="icon-btn star-btn hidden" aria-label="Favorite">
           <svg viewBox="0 0 24 24"><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/></svg>
         </button>
+        <button id="player-rewind-btn" class="radio-super-btn desktop-only hidden" title="Rewind live radio 15 seconds">-15s</button>
+        <button id="player-golive-btn" class="radio-super-btn golive desktop-only hidden" title="Jump back to live broadcast">● Live</button>
+        <button id="player-id-btn" class="radio-super-btn desktop-only hidden" title="Identify currently playing song via audio fingerprint">ID Song</button>
         <button id="player-slsk-btn" class="slsk-pill-btn hidden" title="Find this radio track in Soulseek (slskd)">Soulseek ↗</button>
       </div>
 
@@ -281,6 +284,12 @@
       <button id="np-star-btn" class="icon-btn star-btn hidden" aria-label="Favorite">
         <svg viewBox="0 0 24 24"><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/></svg>
       </button>
+    </div>
+    <div id="np-radio-bar" class="np-radio-bar hidden">
+      <button type="button" id="np-rewind-btn" class="radio-super-btn" title="Rewind live radio 15 seconds">↺ -15s</button>
+      <button type="button" id="np-golive-btn" class="radio-super-btn golive hidden" title="Jump back to live broadcast">● Go Live</button>
+      <button type="button" id="np-id-btn" class="radio-super-btn" title="Identify currently playing song">♫ ID Song</button>
+      <button type="button" id="np-slsk-btn" class="slsk-pill-btn hidden" title="Find this radio track in Soulseek (slskd)">Soulseek ↗</button>
     </div>
     <div class="np-progress" id="np-progress-wrap">
       <input type="range" id="np-seek-bar" class="range-slider" min="0" max="100" value="0" />
