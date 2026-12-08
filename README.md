@@ -1,108 +1,108 @@
-# Naviffy
+# 🎧 Naviffy
 
-A lightweight, zero-dependency, dark-mode Progressive Web App (PWA) for **Navidrome** (and Subsonic-compatible music servers) that brings your **self-hosted music library, live internet radio, ad-free curated channels, 250,000+ live concerts, podcasts, and audiobooks** together in one fast interface.
+**Your all-in-one self-hosted audio hub for Navidrome.**  
+Stream your personal music library, live internet radio, commercial-free stations, 250,000+ live concerts, podcasts, and audiobooks from one fast, dark-mode app—with **zero npm dependencies** and **zero subscriptions**.
+
+![Zero Dependencies](https://img.shields.io/badge/dependencies-0-1db954?style=flat-square)
+![Node.js 20+](https://img.shields.io/badge/node-20%2B-339933?style=flat-square)
+![Docker Ready](https://img.shields.io/badge/docker-ready-2496ed?style=flat-square)
+![PWA Ready](https://img.shields.io/badge/PWA-iPhone%20%7C%20Android%20%7C%20Desktop-8b5cf6?style=flat-square)
+![License: MIT](https://img.shields.io/badge/license-MIT-gray?style=flat-square)
+
+[Features](#-whats-inside) • [Screenshots](#-screenshots) • [Install (Docker)](#-quick-install-docker--recommended) • [Remote Access (Tailscale)](#-listen-from-anywhere-with-tailscale) • [Install on Phone](#-install-as-an-app-iphone-android--desktop) • [Updating](#-updating-naviffy) • [Shortcuts](#%EF%B8%8F-keyboard-shortcuts)
 
 ![Naviffy Home](docs/home-preview.png)
 
-Designed to run effortlessly on a **Raspberry Pi**, home server, or local machine via Docker or Node.js—locally or remotely over **Tailscale**—and install cleanly on **iPhone, Android, macOS, and desktop browsers**.
+---
+
+## ✨ What's Inside
+
+| Source / Feature | What You Get |
+| --- | --- |
+| **🎵 Navidrome Music** | Full library (Albums, Artists, Playlists, Favorites, Search, Stats), synced lyrics (`lrclib.net`), drag-to-reorder Play Queue, and 1-click **Save Queue as Playlist**. |
+| **📻 Live Radio Hub** | Search thousands of stations (Radio Browser), pin favorites, check station health in 1 click, **rewind live radio (`-15s` / `● Go Live`)**, **1-tap Song ID**, and **Soulseek (`slskd`)** quick downloads. |
+| **🌴 Ad-Free Curated Radio** | Built-in **Radio Paradise** (320k AAC & Lossless FLAC) and **SomaFM** (30+ commercial-free channels)—ready to play or save out of the box. |
+| **🎸 Live Concerts** | Stream **250,000+ free live shows** from the Internet Archive Live Music Archive (`archive.org`), searchable by artist, venue, or year. |
+| **🎙️ Podcasts** | Search millions of shows (iTunes or RSS), import/export OPML, adjust speed (`1.0x–2.0x`), skip `-15s/+30s`, and sync progress across devices. |
+| **📚 Audiobooks** | Connect your **Audiobookshelf** server (chapters + synced progress) or stream free classics from **LibriVox**. |
+| **🚗 Driving & Offline** | High-contrast big-button **Driving Mode** (with Wake Lock), **Offline Flight Cache** for music/podcasts/books, **5-band Equalizer**, dynamic ambient artwork colors, and live audio visualizer. |
 
 ---
 
-## Screenshots
+## 📸 Screenshots
 
-### Live Radio Hub, Health Checker & Ad-Free Curated Radio (Radio Paradise & SomaFM)
-![Naviffy Live Radio](docs/radio-preview.png)
+<details open>
+<summary><strong>Live Radio Hub, Station Health Checker & Ad-Free Curated Radio</strong></summary>
+<br />
+<img src="docs/radio-preview.png" alt="Naviffy Live Radio Hub" />
+</details>
 
-### Internet Archive Live Concerts (250,000+ Free Shows)
-![Naviffy Live Concerts](docs/concerts-preview.png)
+<details open>
+<summary><strong>Internet Archive Live Concerts (250,000+ Free Shows)</strong></summary>
+<br />
+<img src="docs/concerts-preview.png" alt="Naviffy Live Concerts" />
+</details>
 
-### Quick Jump Command Palette (`⌘K` / `/`)
-![Naviffy Command Palette](docs/cmdk-preview.png)
-
----
-
-## Features
-
-### Music Library & Queue
-- **Full Navidrome / Subsonic Library:** Home, Quick Picks, Recently Added, Jump Back In, Albums, Artists, Playlists, Favorites, Search, and Listening Stats.
-- **Drag-to-Reorder Play Queue:** Reorder upcoming tracks via drag-and-drop handles (or mobile `↑`/`↓` buttons), remove individual tracks, clear the queue, or click **+ Save as Playlist** to save any ad-hoc queue directly into Navidrome.
-- **Automatic Library Sync:** Polls Navidrome's scan status while open (and immediately when returning to the app) so newly imported music appears automatically.
-- **Synced & Plain Lyrics:** Live synced karaoke-style lyrics (and plain fallback) via `lrclib.net`.
-
-### Live Radio Hub & Superpowers
-- **Live Radio Time-Shift Rewind (`-15s` & `● Go Live`):** Rewind live MP3/AAC and HLS radio streams (with a 90-second HLS back-buffer) and jump back to the live broadcast edge in 1 tap.
-- **1-Tap Song ID ("Shazam for Radio"):** Sample ~5 seconds of any live station directly on the server (works on iOS Safari too!) via **AudD** audio fingerprinting to identify tracks even on stations without ICY tags, pull cover art, log to history, and unlock 1-tap **Soulseek ↗** lookup.
-- **Station Health Checker:** Click **Check Stations** to probe all saved stations in parallel and display live `● Online • 320k / HLS` or `● Offline` badges on every card.
-- **Ad-Free Curated Radio (Zero Setup):** Built-in 1-tap **Radio Paradise** (Main, Mellow, Rock, Global — **320k AAC** & **Lossless FLAC**) and **SomaFM** (30+ commercial-free channels with live listener counts and currently playing tracks), playable instantly or saveable to Navidrome.
-- **Live Song & Artist Metadata + Soulseek (`slskd`) Integration:** Reads ICY `StreamTitle` and HLS/ID3 tags, logs **Recently Heard on Radio**, and launches instant free-slot **Soulseek (`slskd`)** searches & downloads right inside Naviffy.
-- **Built-In Stream Proxy & Per-Station Controls:** Plays MP3, AAC, and HLS (`.m3u8`) streams while avoiding CORS and mixed-content issues, with per-station volume trim, playback mode (`Auto / Proxy / Direct / HLS`), and auto-reconnect.
-
-### Internet Archive Live Concerts
-- **250,000+ Free Legal Live Shows:** Browse and search the Internet Archive Live Music Archive (`archive.org`, `collection:etree`) by artist, band, venue, or year, with quick artist presets (*Grateful Dead, Billy Strings, Phish, Smashing Pumpkins, Goose, King Gizzard, Pearl Jam, Ween*).
-- **Full Setlist Streaming:** Stream entire live concerts straight inside Naviffy's Play Queue with track skipping, seeking, visualizer, ambient artwork colors, and Lock Screen / CarPlay controls.
-
-### Podcasts & Audiobooks
-- **Built-In Podcasts Hub:** Search millions of podcasts via iTunes Search (or paste any RSS feed URL), sync subscriptions and exact episode resume timestamps across devices (`./data:/app/data`), adjust playback speed (`1.0x–2.0x`), skip `-15s/+30s`, view Show Notes, and import/export OPML.
-- **Audiobooks Hub:** Connect your self-hosted **Audiobookshelf** server (with chapters & synced progress) or browse and stream thousands of free public-domain classics from **LibriVox**.
-
-### Visual Polish, Audio & Power-User UX
-- **Dynamic Ambient Artwork Colors & Web Audio Visualizer:** Samples dominant colors from the active album/radio cover to softly tint the Now Playing sheet, Player Bar, and Driving Mode, paired with a toggleable Web Audio spectrum visualizer.
-- **5-Band Web Audio Equalizer:** Built-in presets (*Flat, Classic Rock, Bass Boost, Acoustic, Vocal / NPR Talk, Late Night*) plus custom sliders.
-- **Command Palette (`⌘K` / `/`) & Global Keyboard Shortcuts:** Search Songs, Albums, Artists, Radio Stations, Playlists, Podcasts, and Quick Actions from anywhere, plus full desktop hotkeys (`Space` play/pause, `←/→` seek, `N`/`P` next/prev, `⇧↑`/`⇧↓` volume, `M` mute, `S` shuffle, `R` repeat, `L` lyrics, `Q` queue, `E` EQ, `D` Driving Mode, `?` cheat sheet).
-- **OLED Driving Mode & Offline Flight Cache:** High-contrast big-button Driving Mode with Wake Lock and quick radio presets, plus Service Worker offline caching for music, podcasts, and audiobooks with configurable per-device MB caps.
-- **Zero npm Dependencies & Hardened Proxy:** Pure Node.js built-ins (`http`, `https`, `fs`, `path`, `crypto`) and vanilla HTML/CSS/JS, with SSRF protection on external radio/RSS proxy routes.
+<details open>
+<summary><strong>Quick Jump Command Palette (⌘K / /)</strong></summary>
+<br />
+<img src="docs/cmdk-preview.png" alt="Naviffy Command Palette" />
+</details>
 
 ---
 
-## Build & Runtime Requirements
+## 🚀 Quick Install (Docker — Recommended)
 
-Choose **either** Docker (recommended) **or** a direct Node.js install:
+Works on **Raspberry Pi 4/5**, Linux home servers, Synology/Unraid NAS, and macOS/Windows with Docker Desktop.
 
-### Option A: Docker (Recommended)
-- **Docker Engine** 20.10+ and **Docker Compose** v2+ (`docker compose`)
-- Works on `linux/amd64` and `linux/arm64` (including Raspberry Pi 4/5) — builds from `node:22-alpine`.
+### What You Need
+- [Docker & Docker Compose](https://docs.docker.com/get-docker/)
+- A running **Navidrome** (or Subsonic-compatible) server
 
-### Option B: Local Node.js
-- **Node.js** 20+ (22 LTS recommended)
-- No `npm install` or build step required — zero external packages.
-
-### Upstream Server
-- A running **Navidrome** instance (or any Subsonic API `1.16.1`-compatible server) reachable from the Naviffy host.
-
----
-
-## Quick Start
-
-### 1. Run with Docker Compose (Recommended)
-
+### Step 1 — Clone Naviffy
 ```bash
 git clone https://github.com/brknolan4/naviffy.git
 cd naviffy
 ```
 
-Create a `.env` file with your Navidrome URL (LAN or Tailscale IP—`.env` is gitignored so `git pull` never overwrites it):
+### Step 2 — Set Your Navidrome Address
+Create a `.env` file with your server's IP and Navidrome port (usually `4533`).  
+*(Tip: `.env` is ignored by Git, so future updates will never overwrite your config.)*
 
 ```bash
 echo "NAVIDROME_URL=http://192.168.1.50:4533" > .env
 ```
 
-> **Tip:** If Naviffy and Navidrome share a Docker network, use `http://navidrome:4533`. For remote access over **Tailscale**, use your server's Tailscale IP (e.g. `http://100.x.y.z:4533`) and open `http://100.x.y.z:3005` on your phone or laptop.
+> **Not sure of your server's IP?** Run `hostname -I` on Linux/Raspberry Pi.  
+> **Same Docker network as Navidrome?** You can use `http://navidrome:4533`.
 
-Build and start the container:
-
+### Step 3 — Start Naviffy
 ```bash
 docker compose up -d --build
 ```
 
-Open **`http://<your-server-ip>:3005`** in your browser and sign in with your Navidrome username and password.
+### Step 4 — Open & Sign In
+Open **`http://<your-server-ip>:3005`** in your browser and sign in with your Navidrome username and password. *(Leave the Server URL field blank—it automatically uses your `.env` setting.)*
 
-### Updating Later
+---
 
-```bash
-cd naviffy && git pull && docker compose up -d --build
-```
+## 🌍 Listen From Anywhere with Tailscale
 
-### 2. Run Directly with Node.js
+Want to use Naviffy in your car or away from home **without opening router ports**?
+
+1. Install [Tailscale](https://tailscale.com) on your Raspberry Pi / server and your phone.
+2. Put your server's **Tailscale IP** (`100.x.y.z`) into `~/naviffy/.env`:
+   ```bash
+   echo "NAVIDROME_URL=http://100.x.y.z:4533" > ~/naviffy/.env
+   cd ~/naviffy && docker compose up -d --force-recreate
+   ```
+3. Open **`http://100.x.y.z:3005`** on your phone or laptop from anywhere in the world.
+
+---
+
+## 💻 Alternative: Run Without Docker (Node.js)
+
+Requires **Node.js 20+** (no `npm install` or build step needed).
 
 ```bash
 git clone https://github.com/brknolan4/naviffy.git
@@ -110,56 +110,70 @@ cd naviffy
 NAVIDROME_URL=http://192.168.1.50:4533 PORT=3000 npm start
 ```
 
-Open **`http://localhost:3000`**.
+Then open **`http://localhost:3000`**.
 
 ---
 
-## Configuration
+## 📱 Install as an App (iPhone, Android & Desktop)
 
-| Environment Variable | Default | Description |
-| --- | --- | --- |
-| `PORT` | `3000` | Port the Node.js server listens on inside the container (`docker-compose.yml` maps host `3005` → container `3000`). |
-| `NAVIDROME_URL` | *(empty)* | Default Navidrome base URL (e.g. `http://192.168.1.50:4533` or Tailscale IP). If omitted, users enter it on the login screen. |
-| `SLSKD_URL` | *(empty)* | Optional Soulseek (`slskd`) web UI URL (e.g. `http://192.168.1.50:5030`) for 1-click track search & download from live radio. |
-| `SLSKD_API_KEY` | *(empty)* | Optional `slskd` API key (or use `SLSKD_USERNAME` / `SLSKD_PASSWORD`). |
-| `ABS_URL` | *(empty)* | Optional **Audiobookshelf** server URL (e.g. `http://192.168.1.50:13378`). |
-| `ABS_TOKEN` | *(empty)* | Optional **Audiobookshelf** API token (can also be set in Settings). |
-| `AUDD_API_TOKEN` | *(empty)* | Optional **AudD** API token (`dashboard.audd.io`) for 1-tap **ID Song** audio fingerprinting on live radio (can also be set in Settings). |
-| `ALLOW_PRIVATE_PROXY` | `false` | Set to `true` only if you need `/api/radio-proxy` or `/api/podcasts/feed` to fetch private RFC1918 LAN URLs (Navidrome, `slskd`, and Audiobookshelf always work on LAN). |
+Naviffy is a full Progressive Web App (PWA) with Lock Screen & CarPlay controls.
+
+- **iPhone / iPad (Safari):** Open your Naviffy URL → tap **Share** → **Add to Home Screen**.
+- **Android (Chrome):** Open your Naviffy URL → tap **⋮ Menu** → **Add to Home Screen / Install App**.
+- **macOS / Windows (Chrome / Edge):** Click the **Install App** icon on the right side of the address bar.
 
 ---
 
-## Install as an App (PWA)
+## 🔄 Updating Naviffy
 
-### iPhone / iPad (Safari)
-1. Open **`http://<your-server-ip>:3005`** in **Safari**.
-2. Tap the **Share** button → **Add to Home Screen**.
-3. Launch **Naviffy** directly from your Home Screen like a native app.
+Whenever new features are pushed, update in one command (your `.env` and `./data` podcast progress are preserved):
 
-### Desktop (Chrome / Edge)
-1. Open **`http://<your-server-ip>:3005`**.
-2. Click the **Install App** icon in the address bar.
-
----
-
-## Project Structure
-
-```text
-naviffy/
-├── Dockerfile           # Lightweight node:22-alpine image
-├── docker-compose.yml   # Single-container deployment (port 3005 -> 3000)
-├── package.json         # App metadata & start script (zero dependencies)
-├── server.js            # Static server, Subsonic/radio/podcast/ABS proxies, Song ID, SomaFM & Archive.org APIs
-├── docs/                # README preview screenshots
-└── public/
-    ├── index.html       # App shell, player bar, Cmd+K palette, Driving Mode & Now Playing sheet
-    ├── styles.css       # Responsive dark-mode UI, dynamic ambient colors & visualizer styles
-    ├── app.js           # Subsonic client, audio/HLS engine, live radio, concerts, podcasts, books & EQ
-    ├── sw.js            # Offline Service Worker cache (app shell + cached audio)
-    ├── manifest.json    # PWA web app manifest
-    └── icon.svg         # App icon
+```bash
+cd ~/naviffy && git pull && docker compose up -d --build
 ```
 
-## License
+---
+
+## ⚙️ Optional Integrations & Settings
+
+Everything below is **100% optional** and can be added to your `.env` file (or configured directly in Naviffy's **Settings** screen):
+
+| Variable | Default | What It Unlocks |
+| --- | --- | --- |
+| `NAVIDROME_URL` | *(empty)* | Default Navidrome server URL so you don't have to type it at login. |
+| `PORT` | `3000` | Internal server port (`docker-compose.yml` exposes it on host port `3005`). |
+| `SLSKD_URL` | *(empty)* | Your Soulseek (`slskd`) URL (e.g. `http://192.168.1.50:5030`) for 1-click track downloads from live radio. |
+| `SLSKD_API_KEY` | *(empty)* | API key for `slskd` (or use `SLSKD_USERNAME` & `SLSKD_PASSWORD`). |
+| `ABS_URL` | *(empty)* | Your **Audiobookshelf** server URL (e.g. `http://192.168.1.50:13378`). |
+| `ABS_TOKEN` | *(empty)* | Your **Audiobookshelf** API token (*ABS → Settings → Users*). |
+| `AUDD_API_TOKEN` | *(empty)* | Free **AudD** token (`dashboard.audd.io`) for 1-tap **ID Song** audio fingerprinting on live radio. |
+| `ALLOW_PRIVATE_PROXY` | `false` | Set to `true` only if you stream radio/RSS feeds from private LAN IPs (Navidrome, `slskd`, and Audiobookshelf always work on LAN). |
+
+---
+
+## ⌨️ Keyboard Shortcuts
+
+Press **`?`** anywhere in Naviffy on desktop to view the shortcut cheat sheet:
+
+| Key | Action | Key | Action |
+| --- | --- | --- | --- |
+| `⌘K` / `/` | Quick Jump Command Palette | `Space` | Play / Pause |
+| `←` / `→` | Seek Back / Forward | `N` / `P` | Next / Previous Track |
+| `⇧↑` / `⇧↓` | Volume Up / Down | `M` | Mute / Unmute |
+| `S` / `R` | Toggle Shuffle / Repeat | `L` | Toggle Lyrics / Show Notes |
+| `Q` | Open Play Queue | `E` | Open 5-Band Equalizer |
+| `D` | Toggle Driving Mode | `Esc` | Close Modal / Sheet |
+
+---
+
+## 🛠️ Quick Troubleshooting
+
+- **Login hangs or fails to connect:** Check `cat ~/naviffy/.env` and make sure `NAVIDROME_URL` points to your server's real IP and port, then run `docker compose up -d --force-recreate`.
+- **A specific radio station won't start:** Tap the **✏️ Edit** icon on that station card and switch **Playback Mode** to **Force Pi Proxy** or **Force HLS**, or click **Inspect** to test the stream.
+- **Not seeing a new update in the mobile app:** Close and reopen the installed PWA (or pull-to-refresh in the browser) so the Service Worker loads the latest version.
+
+---
+
+## 📄 License
 
 MIT
