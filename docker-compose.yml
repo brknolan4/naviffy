@@ -8,6 +8,13 @@ services:
     volumes:
       - ./data:/app/data
     environment:
-      # Optional: Set your Navidrome URL so you don't have to type it on login
-      # Example: http://192.168.1.50:4533 (or http://navidrome:4533 if on the same Docker network)
+      # Configure these in your local .env file (gitignored) so every device gets them automatically
       - NAVIDROME_URL=${NAVIDROME_URL:-http://192.168.1.50:4533}
+      - SLSKD_URL=${SLSKD_URL:-}
+      - SLSKD_API_KEY=${SLSKD_API_KEY:-}
+      - SLSKD_USERNAME=${SLSKD_USERNAME:-}
+      - SLSKD_PASSWORD=${SLSKD_PASSWORD:-}
+      - ABS_URL=${ABS_URL:-}
+      - ABS_TOKEN=${ABS_TOKEN:-}
+      - AUDD_API_TOKEN=${AUDD_API_TOKEN:-}
+      - ALLOW_PRIVATE_PROXY=${ALLOW_PRIVATE_PROXY:-false}
