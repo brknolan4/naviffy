@@ -291,7 +291,12 @@
     wakeLock: null,
     radioHealth: {},
     radioIdentifying: false,
-    radioBehindLiveSec: 0
+    radioBehindLiveSec: 0,
+    curatedRadio: null,
+    curatedRadioTab: 'radioparadise',
+    concertQuery: '',
+    concertYear: '',
+    concertSort: 'downloads'
   };
 
   // DOM helpers
@@ -617,11 +622,18 @@
     else if (view === 'audiobooks') renderAudiobooks();
     else if (view === 'audiobook') renderAudiobookDetail(params.id);
     else if (view === 'librivox') renderLibriVoxBook(params);
+    else if (view === 'concerts') renderConcerts();
+    else if (view === 'concert') renderConcertDetail(params);
   }
 
   $('mobile-books-btn').addEventListener('click', () => {
     state.history = [];
     navigate('audiobooks', null, false);
+  });
+
+  $('mobile-concerts-btn')?.addEventListener('click', () => {
+    state.history = [];
+    navigate('concerts', null, false);
   });
 
   $('mobile-stats-btn').addEventListener('click', () => {
@@ -931,7 +943,7 @@
 
     destroyHls();
     audio.playbackRate = 1;
-    audio.src = songStreamUrl(song.id);
+    audio.src = song.directUrl ? song.directUrl : songStreamUrl(song.id);
     audio.play().catch((err) => showToast(`Playback error: ${err.message}`));
     updatePlayerUI();
     updateMediaSession();
@@ -1199,10 +1211,10 @@
         : (item.album || 'NOW PLAYING').toUpperCase();
 
     const art = isRadio
-      ? (radioMeta?.artworkUrl || '')
+      ? (radioMeta?.artworkUrl || item.artworkUrl || '')
       : isPodcast
         ? (item.artworkUrl || '')
-        : (item.coverArt ? coverUrl(item.coverArt, 500) : '');
+        : (item.artworkUrl || (item.coverArt ? coverUrl(item.coverArt, 500) : ''));
     if (art) {
       $('player-art').src = art;
       $('player-art').classList.remove('hidden');
@@ -1221,7 +1233,7 @@
 
     syncVisualizerState();
 
-    const showStar = !isRadio && !isPodcast;
+    const showStar = !isRadio && !isPodcast && !item.directUrl;
     $('player-star-btn').classList.toggle('hidden', !showStar);
     $('np-star-btn').classList.toggle('hidden', !showStar);
     $('player-star-btn').classList.toggle('starred', Boolean(item.starred));
@@ -1243,10 +1255,10 @@
     const isPodcast = item.type === 'podcast';
     const radioMeta = isRadio ? state.radioNowPlaying : null;
     const art = isRadio
-      ? (radioMeta?.artworkUrl || '/icon.svg')
+      ? (radioMeta?.artworkUrl || item.artworkUrl || '/icon.svg')
       : isPodcast
         ? (item.artworkUrl || '/icon.svg')
-        : (item.coverArt ? coverUrl(item.coverArt, 512) : '/icon.svg');
+        : (item.artworkUrl || (item.coverArt ? coverUrl(item.coverArt, 512) : '/icon.svg'));
 
     navigator.mediaSession.metadata = new MediaMetadata({
       title: isRadio ? (radioMeta?.title || item.name) : item.title,
@@ -2767,6 +2779,7 @@
         </div>
       </div>
       <div id="radio-list-container"></div>
+      <div id="curated-radio-container" class="curated-section"></div>
       <div id="radio-history-container"></div>
     `;
 
@@ -2779,7 +2792,279 @@
     });
 
     renderRadioCardsOnly();
+    renderCuratedRadioSection();
     renderRadioHistoryList();
+  }
+
+  async function renderCuratedRadioSection() {
+    const host = $('curated-radio-container');
+    if (!host) return;
+    host.innerHTML = `
+      <div class="section-header" style="margin-bottom:10px">
+        <h2>Ad-Free Curated Radio</h2>
+        <span style="font-size:12px;color:var(--text-secondary)">Commercial-free • 1-tap play or save</span>
+      </div>
+      <div class="curated-tabs">
+        <button type="button" class="genre-chip${state.curatedRadioTab === 'radioparadise' ? ' active' : ''}" data-ctab="radioparadise">Radio Paradise (Lossless / 320k)</button>
+        <button type="button" class="genre-chip${state.curatedRadioTab === 'somafm' ? ' active' : ''}" data-ctab="somafm">SomaFM (30+ Channels)</button>
+      </div>
+      <div id="curated-radio-grid" class="curated-grid">
+        <div class="radio-dir-empty">Loading commercial-free channels...</div>
+      </div>
+    `;
+
+    host.querySelectorAll('[data-ctab]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.curatedRadioTab = btn.dataset.ctab;
+        renderCuratedRadioSection();
+      });
+    });
+
+    if (!state.curatedRadio) {
+      try {
+        state.curatedRadio = await fetch('/api/radio-curated').then((r) => r.json());
+      } catch {
+        const g = $('curated-radio-grid');
+        if (g) g.innerHTML = '<div class="radio-dir-empty">Could not load curated channels right now.</div>';
+        return;
+      }
+    }
+
+    const grid = $('curated-radio-grid');
+    if (!grid) return;
+    const list =
+      state.curatedRadioTab === 'somafm'
+        ? (state.curatedRadio?.somafm || [])
+        : (state.curatedRadio?.radioParadise || []);
+
+    if (!list.length) {
+      grid.innerHTML = '<div class="radio-dir-empty">No channels available right now.</div>';
+      return;
+    }
+
+    const savedUrls = new Set((state.radios || []).map((r) => String(r.streamUrl || '').trim().toLowerCase()));
+    grid.innerHTML = '';
+
+    list.forEach((ch) => {
+      const card = document.createElement('div');
+      card.className = 'curated-card';
+      const alreadySaved = savedUrls.has(String(ch.streamUrl || '').toLowerCase());
+      const artHtml = ch.artworkUrl
+        ? `<img class="curated-art" src="${escapeHtml(ch.artworkUrl)}" alt="" loading="lazy" />`
+        : `<div class="curated-art" style="background:${ch.gradient || 'linear-gradient(135deg,#0f766e,#1d4ed8)'}">RP</div>`;
+
+      card.innerHTML = `
+        <div>
+          <div class="curated-card-head">
+            ${artHtml}
+            <div class="curated-meta">
+              <div class="curated-name">${escapeHtml(ch.shortName || ch.name)}</div>
+              <div class="curated-genre">${escapeHtml(ch.genre || 'Commercial-Free')}${ch.listeners ? ` • ${ch.listeners.toLocaleString()} listening` : ''}</div>
+            </div>
+          </div>
+          ${ch.description ? `<div class="curated-desc" style="margin-top:8px">${escapeHtml(ch.description)}</div>` : ''}
+          ${ch.lastPlaying ? `<div class="curated-now" style="margin-top:8px">♫ ${escapeHtml(ch.lastPlaying)}</div>` : ''}
+        </div>
+        <div class="curated-actions">
+          <span class="curated-quality">${escapeHtml(ch.quality || '')}</span>
+          <div style="display:flex;gap:6px">
+            ${ch.flacUrl ? '<button type="button" class="copy-btn curated-flac-btn" title="Stream Lossless FLAC">FLAC</button>' : ''}
+            <button type="button" class="btn-primary curated-play-btn" style="padding:6px 12px;font-size:12px">▶ Play</button>
+            <button type="button" class="copy-btn curated-save-btn" ${alreadySaved ? 'disabled' : ''}>${alreadySaved ? 'Saved ✓' : '+ Save'}</button>
+          </div>
+        </div>
+      `;
+
+      const launchStation = (url, labelSuffix = '') => {
+        playRadioStation({
+          id: `${ch.id}${labelSuffix}`,
+          name: labelSuffix ? `${ch.name} (${labelSuffix})` : ch.name,
+          streamUrl: url,
+          homepageUrl: ch.homepageUrl || '',
+          artworkUrl: ch.artworkUrl || ''
+        });
+        showToast(`Playing ${ch.shortName || ch.name}`);
+      };
+
+      card.addEventListener('click', () => launchStation(ch.streamUrl));
+      card.querySelector('.curated-play-btn').addEventListener('click', (e) => {
+        e.stopPropagation();
+        launchStation(ch.streamUrl);
+      });
+      card.querySelector('.curated-flac-btn')?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        launchStation(ch.flacUrl, 'FLAC');
+      });
+      const saveBtn = card.querySelector('.curated-save-btn');
+      saveBtn.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        saveBtn.disabled = true;
+        saveBtn.textContent = 'Saving...';
+        try {
+          await api('createInternetRadioStation', {
+            name: ch.name,
+            streamUrl: ch.streamUrl,
+            homepageUrl: ch.homepageUrl || ''
+          });
+          showToast(`Saved "${ch.name}" to your stations`);
+          await loadRadios();
+          renderRadioCardsOnly();
+          saveBtn.textContent = 'Saved ✓';
+        } catch (err) {
+          saveBtn.disabled = false;
+          saveBtn.textContent = '+ Save';
+          showToast(`Save failed: ${err.message}`);
+        }
+      });
+
+      grid.appendChild(card);
+    });
+  }
+
+  // --- Internet Archive Live Concerts (etree) ---
+  async function renderConcerts() {
+    $('topbar-title').textContent = 'Live Concerts';
+    const vc = $('view-container');
+    const presets = ['Grateful Dead', 'Billy Strings', 'Phish', 'Smashing Pumpkins', 'Goose', 'King Gizzard', 'Pearl Jam', 'Ween'];
+
+    vc.innerHTML = `
+      <div class="section-header" style="margin-bottom:10px">
+        <h2>Live Music Archive <span style="font-size:13px;font-weight:500;color:var(--text-secondary)">• 250,000+ free shows on archive.org</span></h2>
+      </div>
+      <form id="concert-search-form" class="concert-search-bar">
+        <input type="search" id="concert-q-input" class="radio-filter-input" placeholder="Search artist, band, or venue (e.g. Grateful Dead, Red Rocks)..." value="${escapeHtml(state.concertQuery || '')}" />
+        <input type="text" id="concert-year-input" class="radio-filter-input" style="width:92px" placeholder="Year" maxlength="4" value="${escapeHtml(state.concertYear || '')}" />
+        <select id="concert-sort-select" class="settings-select">
+          <option value="downloads"${state.concertSort === 'downloads' ? ' selected' : ''}>Most Popular</option>
+          <option value="date"${state.concertSort === 'date' ? ' selected' : ''}>Newest Shows</option>
+        </select>
+        <button type="submit" class="btn-primary" style="padding:9px 16px;font-size:13px">Search</button>
+      </form>
+      <div class="radio-genre-chips" id="concert-artist-chips">
+        ${presets.map((p) => `<button type="button" class="genre-chip${state.concertQuery.toLowerCase() === p.toLowerCase() ? ' active' : ''}" data-artist="${escapeHtml(p)}">${escapeHtml(p)}</button>`).join('')}
+      </div>
+      <div id="concert-results-wrap"><p style="color:var(--text-secondary);margin-top:14px">Loading live concerts...</p></div>
+    `;
+
+    const runSearch = async () => {
+      const q = $('concert-q-input').value.trim();
+      const year = $('concert-year-input').value.trim();
+      const sort = $('concert-sort-select').value;
+      state.concertQuery = q;
+      state.concertYear = year;
+      state.concertSort = sort;
+      document.querySelectorAll('#concert-artist-chips .genre-chip').forEach((c) => {
+        c.classList.toggle('active', Boolean(q) && c.dataset.artist.toLowerCase() === q.toLowerCase());
+      });
+      const wrap = $('concert-results-wrap');
+      if (!wrap) return;
+      wrap.innerHTML = '<p style="color:var(--text-secondary);margin-top:14px">Searching Internet Archive Live Music Archive...</p>';
+      try {
+        const params = new URLSearchParams({ sort });
+        if (q) params.set('q', q);
+        if (year) params.set('year', year);
+        const data = await fetch(`/api/concerts/search?${params.toString()}`).then((r) => r.json());
+        if (data.error) throw new Error(data.detail || data.error);
+        const shows = data.shows || [];
+        if (!shows.length) {
+          wrap.innerHTML = '<div class="empty-state"><h3>No shows matched</h3><p>Try another artist name or clear the year filter.</p></div>';
+          return;
+        }
+        const grid = document.createElement('div');
+        grid.className = 'concert-grid';
+        shows.forEach((show) => {
+          const card = document.createElement('div');
+          card.className = 'concert-card';
+          const loc = [show.venue, show.city].filter(Boolean).join(' • ');
+          card.innerHTML = `
+            <div class="concert-card-top">
+              <span class="concert-date-badge">${escapeHtml(show.date || 'LIVE')}</span>
+              <span class="concert-dl-badge">${show.downloads ? `${show.downloads.toLocaleString()} plays` : ''}</span>
+            </div>
+            <div class="concert-artist">${escapeHtml(show.artist)}</div>
+            <div class="concert-venue">${escapeHtml(loc || 'Live Concert Recording')}</div>
+            <div class="concert-title">${escapeHtml(show.title)}</div>
+          `;
+          card.addEventListener('click', () => navigate('concert', { id: show.id, preview: show }));
+          grid.appendChild(card);
+        });
+        wrap.innerHTML = '';
+        wrap.appendChild(grid);
+      } catch (err) {
+        wrap.innerHTML = `<div class="empty-state"><h3>Could not load concerts</h3><p>${escapeHtml(err.message)}</p></div>`;
+      }
+    };
+
+    $('concert-search-form').addEventListener('submit', (e) => {
+      e.preventDefault();
+      runSearch();
+    });
+    $('concert-sort-select').addEventListener('change', runSearch);
+    document.querySelectorAll('#concert-artist-chips .genre-chip').forEach((chip) => {
+      chip.addEventListener('click', () => {
+        $('concert-q-input').value = chip.dataset.artist;
+        runSearch();
+      });
+    });
+
+    runSearch();
+  }
+
+  async function renderConcertDetail(params) {
+    const showId = typeof params === 'string' ? params : params?.id;
+    const vc = $('view-container');
+    $('topbar-title').textContent = params?.preview?.artist || 'Live Concert';
+    vc.innerHTML = '<p style="color:var(--text-secondary)">Loading concert setlist from archive.org...</p>';
+    try {
+      const show = await fetch(`/api/concerts/show/${encodeURIComponent(showId)}`).then((r) => r.json());
+      if (show.error) throw new Error(show.detail || show.error);
+      const tracks = show.tracks || [];
+      const subParts = [show.artist, show.date, show.venue, show.city, `${tracks.length} tracks`, show.formatLabel].filter(Boolean);
+
+      vc.innerHTML = `
+        <div class="detail-hero">
+          <img class="detail-art" src="${escapeHtml(show.artworkUrl || '/icon.svg')}" onerror="this.src='/icon.svg'" alt="" />
+          <div class="detail-meta">
+            <div class="detail-type">Live Concert • Internet Archive${show.hasFlac ? ' • FLAC Archive' : ''}</div>
+            <h1 class="detail-title">${escapeHtml(show.artist)}${show.date ? ` (${escapeHtml(show.date)})` : ''}</h1>
+            <div class="detail-sub">${escapeHtml(subParts.join(' • '))}</div>
+            ${show.source ? `<div style="font-size:12px;color:var(--text-muted);margin-top:6px">Source: ${escapeHtml(show.source.slice(0, 160))}</div>` : ''}
+            <div class="detail-actions">
+              ${tracks.length ? '<button id="concert-play-all" class="btn-primary">▶ Play Full Concert</button>' : ''}
+              <a class="btn-secondary" style="padding:10px 16px;text-decoration:none;font-size:13px" href="https://archive.org/details/${encodeURIComponent(show.id)}" target="_blank" rel="noopener">Open on Archive.org ↗</a>
+            </div>
+          </div>
+        </div>
+        <div class="track-list" id="concert-track-list"></div>
+      `;
+
+      if (tracks.length) {
+        $('concert-play-all').addEventListener('click', () => playSongList(tracks, 0));
+      }
+      const list = $('concert-track-list');
+      if (!tracks.length) {
+        list.innerHTML = '<div class="empty-state"><h3>No streamable audio tracks found</h3><p>Try opening another recording of this show.</p></div>';
+        return;
+      }
+      tracks.forEach((tr, i) => {
+        const row = document.createElement('div');
+        const isActive = state.currentItem?.type === 'song' && state.currentItem.id === tr.id;
+        row.className = `track-row${isActive ? ' active' : ''}`;
+        row.innerHTML = `
+          <div class="track-num">${tr.track || i + 1}</div>
+          <div class="track-info">
+            <div class="track-title">${escapeHtml(tr.title)}</div>
+            <div class="track-artist">${escapeHtml(tr.artist)}</div>
+          </div>
+          <div class="track-duration">${formatTime(tr.duration)}</div>
+          <div class="track-actions"></div>
+        `;
+        row.addEventListener('click', () => playSongList(tracks, i));
+        list.appendChild(row);
+      });
+    } catch (err) {
+      vc.innerHTML = `<div class="empty-state"><h3>Could not load concert</h3><p>${escapeHtml(err.message)}</p></div>`;
+    }
   }
 
   // Add Radio Modal handlers (Directory Search + Manual URL)
@@ -5326,6 +5611,7 @@
       { title: 'Go to Radio', sub: 'Navigation', badge: 'View', run: () => navigate('radio') },
       { title: 'Go to Podcasts', sub: 'Navigation', badge: 'View', run: () => navigate('podcasts') },
       { title: 'Go to Audiobooks', sub: 'Navigation', badge: 'View', run: () => navigate('audiobooks') },
+      { title: 'Go to Live Concerts', sub: 'Internet Archive (250k+ Shows)', badge: 'View', run: () => navigate('concerts') },
       { title: 'Go to Your Library', sub: 'Navigation', badge: 'View', run: () => navigate('library') },
       { title: 'Open Play Queue', sub: 'Navigation', badge: 'Q', run: () => navigate('queue') },
       { title: 'Open Stats', sub: 'Navigation', badge: 'View', run: () => navigate('stats') },

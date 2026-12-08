@@ -69,6 +69,8 @@ function validateExternalUrl(rawUrl) {
 }
 const lyricsCache = new Map();
 const podcastFeedCache = new Map();
+const concertShowCache = new Map();
+let curatedRadioCache = { ts: 0, data: null };
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -1438,6 +1440,214 @@ async function searchLibriVox(query) {
     }));
 }
 
+// --- Curated Commercial-Free Radio (Radio Paradise & SomaFM) ---
+const RADIO_PARADISE_CHANNELS = [
+  {
+    id: 'rp-main',
+    network: 'radioparadise',
+    name: 'Radio Paradise — Main Mix',
+    description: 'Eclectic blend of modern & classic rock, world music, electronica & jazz. 100% listener-supported, commercial-free.',
+    genre: 'Eclectic • Rock • Indie • World',
+    streamUrl: 'https://stream.radioparadise.com/aac-320',
+    flacUrl: 'https://stream.radioparadise.com/flac',
+    homepageUrl: 'https://radioparadise.com',
+    quality: '320k AAC / FLAC',
+    gradient: 'linear-gradient(135deg, #0f766e, #1d4ed8)'
+  },
+  {
+    id: 'rp-mellow',
+    network: 'radioparadise',
+    name: 'Radio Paradise — Mellow Mix',
+    description: 'Laid-back, soulful acoustic, folk, ambient & chill tracks curated by Bill & Rebecca Goldsmith.',
+    genre: 'Mellow • Acoustic • Chill',
+    streamUrl: 'https://stream.radioparadise.com/mellow-320',
+    flacUrl: 'https://stream.radioparadise.com/mellow-flac',
+    homepageUrl: 'https://radioparadise.com',
+    quality: '320k AAC / FLAC',
+    gradient: 'linear-gradient(135deg, #312e81, #0d9488)'
+  },
+  {
+    id: 'rp-rock',
+    network: 'radioparadise',
+    name: 'Radio Paradise — Rock Mix',
+    description: 'Heavier, guitar-driven classic, indie, alt & progressive rock without a single commercial.',
+    genre: 'Classic Rock • Alt • Indie',
+    streamUrl: 'https://stream.radioparadise.com/rock-320',
+    flacUrl: 'https://stream.radioparadise.com/rock-flac',
+    homepageUrl: 'https://radioparadise.com',
+    quality: '320k AAC / FLAC',
+    gradient: 'linear-gradient(135deg, #991b1b, #ea580c)'
+  },
+  {
+    id: 'rp-global',
+    network: 'radioparadise',
+    name: 'Radio Paradise — Global Mix',
+    description: 'Music from around the planet—Afrobeat, Latin, reggae, European & global grooves.',
+    genre: 'World • Global • Grooves',
+    streamUrl: 'https://stream.radioparadise.com/global-320',
+    flacUrl: 'https://stream.radioparadise.com/global-flac',
+    homepageUrl: 'https://radioparadise.com',
+    quality: '320k AAC / FLAC',
+    gradient: 'linear-gradient(135deg, #7c2d12, #047857)'
+  }
+];
+
+async function getCuratedRadioChannels() {
+  if (curatedRadioCache.data && Date.now() - curatedRadioCache.ts < 20 * 60 * 1000) {
+    return curatedRadioCache.data;
+  }
+  let somafm = [];
+  try {
+    const raw = await fetchJson('https://api.somafm.com/channels.json', 7000);
+    const list = Array.isArray(raw?.channels) ? raw.channels : [];
+    somafm = list
+      .map((ch) => ({
+        id: `soma-${ch.id}`,
+        network: 'somafm',
+        name: `SomaFM — ${ch.title || ch.id}`,
+        shortName: ch.title || ch.id,
+        description: String(ch.description || '').trim(),
+        genre: String(ch.genre || '').replace(/\|/g, ' • ').trim(),
+        listeners: Number(ch.listeners || 0),
+        lastPlaying: String(ch.lastPlaying || '').trim(),
+        artworkUrl: ch.xlimage || ch.largeimage || ch.image || '',
+        streamUrl: `https://ice1.somafm.com/${encodeURIComponent(ch.id)}-128-mp3`,
+        homepageUrl: `https://somafm.com/${encodeURIComponent(ch.id)}/`,
+        quality: '128k MP3'
+      }))
+      .sort((a, b) => b.listeners - a.listeners);
+  } catch {
+    somafm = [];
+  }
+
+  const data = {
+    radioParadise: RADIO_PARADISE_CHANNELS,
+    somafm
+  };
+  curatedRadioCache = { ts: Date.now(), data };
+  return data;
+}
+
+// --- Internet Archive Live Music Archive (Concerts) ---
+async function searchArchiveConcerts({ q = '', year = '', sort = 'downloads' } = {}) {
+  const cleanQ = String(q || '').replace(/["\\]/g, ' ').trim();
+  const cleanYear = String(year || '').replace(/[^0-9]/g, '').slice(0, 4);
+  const terms = ['collection:(etree)', 'mediatype:(etree)'];
+  if (cleanQ) {
+    terms.push(`(creator:("${cleanQ}") OR title:("${cleanQ}") OR venue:("${cleanQ}") OR subject:("${cleanQ}"))`);
+  }
+  if (cleanYear.length === 4) {
+    terms.push(`year:${cleanYear}`);
+  }
+  const sortField = sort === 'date' ? 'date desc' : 'downloads desc';
+  const params = new URLSearchParams({
+    q: terms.join(' AND '),
+    output: 'json',
+    rows: '30',
+    page: '1'
+  });
+  ['identifier', 'title', 'creator', 'date', 'venue', 'coverage', 'downloads', 'avg_rating'].forEach((f) => {
+    params.append('fl[]', f);
+  });
+  params.append('sort[]', sortField);
+
+  const data = await fetchJson(`https://archive.org/advancedsearch.php?${params.toString()}`, 9000);
+  const docs = Array.isArray(data?.response?.docs) ? data.response.docs : [];
+  return docs.map((d) => ({
+    id: d.identifier,
+    title: String(d.title || d.identifier).trim(),
+    artist: Array.isArray(d.creator) ? d.creator.join(', ') : String(d.creator || 'Live Recording').trim(),
+    date: String(d.date || '').slice(0, 10),
+    venue: String(d.venue || '').trim(),
+    city: String(d.coverage || '').trim(),
+    downloads: Number(d.downloads || 0),
+    rating: d.avg_rating ? Number(d.avg_rating) : null,
+    artworkUrl: `https://archive.org/services/img/${encodeURIComponent(d.identifier)}`
+  }));
+}
+
+async function getArchiveConcertShow(showId) {
+  const cached = concertShowCache.get(showId);
+  if (cached && Date.now() - cached.ts < 30 * 60 * 1000) {
+    return cached.data;
+  }
+  const data = await fetchJson(`https://archive.org/metadata/${encodeURIComponent(showId)}`, 9000);
+  const meta = data?.metadata || {};
+  const files = Array.isArray(data?.files) ? data.files : [];
+
+  const pickByFormat = (formats) =>
+    files.filter((f) => f && f.name && formats.includes(String(f.format || '').toLowerCase()));
+
+  let audioFiles = pickByFormat(['vbr mp3', 'mp3', '128kbps mp3', '64kbps mp3']);
+  let formatLabel = 'MP3';
+  if (!audioFiles.length) {
+    audioFiles = pickByFormat(['ogg vorbis']);
+    formatLabel = 'OGG';
+  }
+  if (!audioFiles.length) {
+    audioFiles = pickByFormat(['flac', '24bit flac']);
+    formatLabel = 'FLAC';
+  }
+  if (!audioFiles.length) {
+    audioFiles = files.filter((f) => f && /\.(mp3|m4a|ogg|flac)$/i.test(String(f.name || '')));
+  }
+
+  const hasFlac = files.some((f) => /flac/i.test(String(f?.format || '')));
+  audioFiles.sort((a, b) => {
+    const ta = parseInt(a.track, 10);
+    const tb = parseInt(b.track, 10);
+    if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return ta - tb;
+    return String(a.name || '').localeCompare(String(b.name || ''));
+  });
+
+  const artist = Array.isArray(meta.creator) ? meta.creator.join(', ') : String(meta.creator || 'Live Recording').trim();
+  const dateStr = String(meta.date || '').slice(0, 10);
+  const albumTitle = [meta.venue || meta.title || showId, dateStr].filter(Boolean).join(' • ');
+  const artworkUrl = `https://archive.org/services/img/${encodeURIComponent(showId)}`;
+
+  const tracks = audioFiles.map((f, idx) => {
+    const rawName = String(f.name || '');
+    const cleanTitle = String(f.title || rawName.replace(/\.[^.]+$/, '').replace(/^.*?[-_]\s*/, '')).trim();
+    const dur = parseDurationToSec(f.length);
+    const encodedPath = rawName
+      .split('/')
+      .map((seg) => encodeURIComponent(seg))
+      .join('/');
+    return {
+      id: `ia-${showId}-${idx}`,
+      track: parseInt(f.track, 10) || idx + 1,
+      title: cleanTitle || `Track ${idx + 1}`,
+      artist,
+      album: albumTitle,
+      duration: dur,
+      artworkUrl,
+      directUrl: `https://archive.org/download/${encodeURIComponent(showId)}/${encodedPath}`
+    };
+  });
+
+  const result = {
+    id: showId,
+    title: String(meta.title || showId).trim(),
+    artist,
+    date: dateStr,
+    venue: String(meta.venue || '').trim(),
+    city: String(meta.coverage || '').trim(),
+    source: stripHtmlTags(meta.source || meta.lineage || '').slice(0, 400),
+    taper: String(meta.taper || '').trim(),
+    description: stripHtmlTags(meta.description || '').slice(0, 800),
+    artworkUrl,
+    formatLabel,
+    hasFlac,
+    tracks
+  };
+
+  if (concertShowCache.size >= 40) {
+    concertShowCache.delete(concertShowCache.keys().next().value);
+  }
+  concertShowCache.set(showId, { ts: Date.now(), data: result });
+  return result;
+}
+
 function serveStatic(reqPath, res) {
   const safePath = path.normalize(reqPath === '/' ? '/index.html' : reqPath).replace(/^(\.\.[/\\])+/, '');
   let filePath = path.join(PUBLIC_DIR, safePath);
@@ -1533,6 +1743,42 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { stations });
     } catch (err) {
       return sendJson(res, 502, { error: 'Could not reach Radio Browser directory', detail: err.message });
+    }
+  }
+
+  // Curated commercial-free radio (Radio Paradise + SomaFM)
+  if (pathname === '/api/radio-curated' && req.method === 'GET') {
+    try {
+      const data = await getCuratedRadioChannels();
+      return sendJson(res, 200, data);
+    } catch (err) {
+      return sendJson(res, 502, { error: 'Could not load curated radio', detail: err.message });
+    }
+  }
+
+  // Internet Archive Live Music Archive (Concerts) search & show detail
+  if (pathname === '/api/concerts/search' && req.method === 'GET') {
+    const q = urlObj.searchParams.get('q') || '';
+    const year = urlObj.searchParams.get('year') || '';
+    const sort = urlObj.searchParams.get('sort') || 'downloads';
+    try {
+      const shows = await searchArchiveConcerts({ q, year, sort });
+      return sendJson(res, 200, { shows });
+    } catch (err) {
+      return sendJson(res, 502, { error: 'Could not search Internet Archive concerts', detail: err.message });
+    }
+  }
+
+  if (pathname.startsWith('/api/concerts/show/') && req.method === 'GET') {
+    const showId = decodeURIComponent(pathname.slice('/api/concerts/show/'.length));
+    if (!showId || /[^a-zA-Z0-9._-]/.test(showId)) {
+      return sendJson(res, 400, { error: 'Invalid concert identifier' });
+    }
+    try {
+      const show = await getArchiveConcertShow(showId);
+      return sendJson(res, 200, show);
+    } catch (err) {
+      return sendJson(res, 502, { error: 'Could not load concert tracks', detail: err.message });
     }
   }
 
