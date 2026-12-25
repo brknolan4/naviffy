@@ -7,6 +7,7 @@ services:
       - "3005:3000"
     volumes:
       - ./data:/app/data
+      - /mnt/media/music:/music
     environment:
       # Configure these in your local .env file (gitignored) so every device gets them automatically
       - NAVIDROME_URL=${NAVIDROME_URL:-http://192.168.1.50:4533}
@@ -14,7 +15,10 @@ services:
       - SLSKD_API_KEY=${SLSKD_API_KEY:-}
       - SLSKD_USERNAME=${SLSKD_USERNAME:-}
       - SLSKD_PASSWORD=${SLSKD_PASSWORD:-}
+      - MUSIC_DIR=/music
       - ABS_URL=${ABS_URL:-}
       - ABS_TOKEN=${ABS_TOKEN:-}
       - AUDD_API_TOKEN=${AUDD_API_TOKEN:-}
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      - SEATGEEK_CLIENT_ID=${SEATGEEK_CLIENT_ID:-}
       - ALLOW_PRIVATE_PROXY=${ALLOW_PRIVATE_PROXY:-false}

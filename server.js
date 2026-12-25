@@ -13,6 +13,9 @@ const DEFAULT_SLSKD_URL = (process.env.SLSKD_URL || '').replace(/\/+$/, '');
 const SLSKD_USERNAME = process.env.SLSKD_USERNAME || '';
 const SLSKD_PASSWORD = process.env.SLSKD_PASSWORD || '';
 const SLSKD_API_KEY = process.env.SLSKD_API_KEY || '';
+const MUSIC_DIR = (process.env.MUSIC_DIR || '/music').replace(/\/+$/, '');
+const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || '').trim();
+const SEATGEEK_CLIENT_ID = (process.env.SEATGEEK_CLIENT_ID || '').trim();
 const DEFAULT_ABS_URL = (process.env.ABS_URL || '').replace(/\/+$/, '');
 const DEFAULT_ABS_TOKEN = process.env.ABS_TOKEN || '';
 const DEFAULT_AUDD_TOKEN = process.env.AUDD_API_TOKEN || '';
@@ -263,7 +266,10 @@ function proxyRequest(targetUrl, req, res, redirectsLeft = 10, isRadio = false) 
     }
   });
 
-  req.on('close', () => upstreamReq.destroy());
+  upstreamReq.setTimeout(0);
+  res.on('close', () => {
+    if (!res.writableEnded) upstreamReq.destroy();
+  });
   upstreamReq.end();
 }
 
@@ -391,7 +397,7 @@ function fetchRadioMetadata(targetUrl, redirectsLeft = 5) {
       }
     );
 
-    req.setTimeout(6000, () => {
+    req.setTimeout(10000, () => {
       req.destroy();
       finish({ title: null, artist: null, raw: null, supported: false });
     });
@@ -1015,7 +1021,7 @@ async function fetchSlskdSearchResponses(baseUrl, searchId) {
         });
       }
     );
-    req.setTimeout(6000, () => {
+    req.setTimeout(10000, () => {
       req.destroy();
       reject(new Error('Request timed out'));
     });
@@ -1076,6 +1082,246 @@ async function enqueueSlskdDownload(baseUrl, username, filename, size) {
   return { queued: true };
 }
 
+function cleanSlskdAutoQuery(artist, title) {
+  const clean = (s) =>
+    String(s || '')
+      .replace(/\([^)]*(remaster|live|radio edit|feat\.?|ft\.?|version|mix|edit|mono|stereo|deluxe|bonus)[^)]*\)/gi, '')
+      .replace(/\[[^\]]*\]/g, '')
+      .replace(/\b(feat\.?|ft\.?)\s+.*$/i, '')
+      .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  return [clean(artist), clean(title)].filter(Boolean).join(' ').trim();
+}
+
+function tokenizeSlskdText(str) {
+  return String(str || '')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .split(/\s+/)
+    .filter((w) => w.length >= 2 && !['the', 'and', 'for', 'with', 'from', 'feat', 'mp3', 'flac', 'm4a', 'aac'].includes(w));
+}
+
+function scoreSlskdCandidate(item, artist, title) {
+  const size = Number(item.size || 0);
+  if (size > 0 && (size < 1000000 || size > 130000000)) return -999;
+
+  const fullLower = String(item.filename || '').toLowerCase();
+  const shortLower = String(item.shortName || '').toLowerCase();
+  const reqLower = `${artist || ''} ${title || ''}`.toLowerCase();
+  const titleTokens = tokenizeSlskdText(title);
+  const artistTokens = tokenizeSlskdText(artist);
+
+  let score = 0;
+  if (titleTokens.length) {
+    const matchedTitle = titleTokens.filter((t) => shortLower.includes(t) || fullLower.includes(t)).length;
+    const ratio = matchedTitle / titleTokens.length;
+    if (ratio < 0.5) return -500;
+    score += ratio * 60;
+    const shortMatched = titleTokens.filter((t) => shortLower.includes(t)).length;
+    score += (shortMatched / titleTokens.length) * 20;
+  }
+  if (artistTokens.length) {
+    const matchedArtist = artistTokens.filter((t) => fullLower.includes(t)).length;
+    score += (matchedArtist / artistTokens.length) * 30;
+  }
+
+  for (const bad of ['karaoke', 'instrumental', 'acapella', 'a capella', 'tribute', 'cover', 'remix', 'live', 'demo', 'sped up', 'slowed']) {
+    if (fullLower.includes(bad) && !reqLower.includes(bad)) {
+      score -= 45;
+    }
+  }
+
+  if (item.ext === 'FLAC') score += 28;
+  else if (item.bitRate >= 320) score += 22;
+  else if (item.bitRate >= 256) score += 18;
+  else if (item.ext === 'M4A' || item.ext === 'AAC') score += 16;
+  else if (item.bitRate >= 192) score += 12;
+  else score += 5;
+
+  if (item.hasFreeUploadSlot && item.queueLength === 0) score += 35;
+  else if (item.hasFreeUploadSlot) score += 15;
+  else if (item.queueLength <= 2) score += 5;
+  else score -= Math.min(30, item.queueLength * 5);
+
+  score += Math.min(15, Math.log10(Math.max(1, item.uploadSpeed || 1)) * 2);
+  return score;
+}
+
+async function fetchSlskdRawCandidates(baseUrl, searchId) {
+  const base = String(baseUrl || DEFAULT_SLSKD_URL || '').trim().replace(/\/+$/, '');
+  if (!base || !searchId) return [];
+  const headers = await getSlskdAuthHeaders(base);
+  if (!headers) throw new Error('slskd credentials not configured');
+
+  const parsed = new URL(`${base}/api/v0/searches/${encodeURIComponent(searchId)}/responses`);
+  const client = parsed.protocol === 'https:' ? https : http;
+  const responses = await new Promise((resolve, reject) => {
+    const req = client.request(
+      parsed,
+      { method: 'GET', headers: { Accept: 'application/json', ...headers } },
+      (res) => {
+        let raw = '';
+        res.on('data', (c) => (raw += c.toString('utf8')));
+        res.on('end', () => {
+          if (res.statusCode < 200 || res.statusCode >= 300) return reject(new Error(`HTTP ${res.statusCode}`));
+          try {
+            resolve(raw ? JSON.parse(raw) : []);
+          } catch {
+            resolve([]);
+          }
+        });
+      }
+    );
+    req.setTimeout(10000, () => {
+      req.destroy();
+      reject(new Error('Request timed out'));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+
+  const AUDIO_RE = /\.(flac|mp3|m4a|aac)$/i;
+  const flat = [];
+  for (const resp of Array.isArray(responses) ? responses : []) {
+    const freeSlot = Boolean(resp.hasFreeUploadSlot);
+    const qLen = Number(resp.queueLength || 0);
+    const speed = Number(resp.uploadSpeed || 0);
+    for (const file of resp.files || []) {
+      const fn = String(file.filename || '');
+      if (!AUDIO_RE.test(fn)) continue;
+      const ext = (fn.match(/\.([^.]+)$/)?.[1] || '').toUpperCase();
+      const shortName = fn.split(/[\\/]/).pop() || fn;
+      flat.push({
+        username: resp.username,
+        filename: fn,
+        shortName,
+        size: Number(file.size || 0),
+        bitRate: Number(file.bitRate || 0),
+        ext,
+        hasFreeUploadSlot: freeSlot,
+        queueLength: qLen,
+        uploadSpeed: speed
+      });
+    }
+  }
+  return flat;
+}
+
+async function autoDownloadSlskdTrack({ baseUrl, artist = '', title = '', query = '', excludeUsernames = [] }) {
+  const excluded = new Set((excludeUsernames || []).map((u) => String(u || '').toLowerCase()));
+  const base = String(baseUrl || DEFAULT_SLSKD_URL || '').trim().replace(/\/+$/, '');
+  if (!base) throw new Error('No slskd URL configured');
+  const cleanQuery = String(query || '').trim() || cleanSlskdAutoQuery(artist, title) || [artist, title].filter(Boolean).join(' ').trim();
+  if (!cleanQuery) throw new Error('Track query is required');
+
+  const existing = findExistingLibraryTrack(artist, title);
+  if (existing) {
+    return {
+      queued: false,
+      alreadyInLibrary: true,
+      existingFile: existing.rel,
+      reason: `Already in your library (${existing.ext})`,
+      query: cleanQuery
+    };
+  }
+
+  const started = await triggerSlskdSearch(base, cleanQuery);
+  if (!started.started || !started.id) {
+    return { queued: false, reason: 'Could not start Soulseek search (check slskd credentials)', query: cleanQuery, slskdUrl: started.url || `${base}/searches` };
+  }
+
+  let bestOpen = null;
+  let bestFallback = null;
+  let totalFound = 0;
+
+  for (let attempt = 0; attempt < 12; attempt++) {
+    await new Promise((r) => setTimeout(r, attempt === 0 ? 2200 : 1500));
+    let candidates = [];
+    try {
+      candidates = await fetchSlskdRawCandidates(base, started.id);
+    } catch {
+      continue;
+    }
+    totalFound = candidates.length;
+    if (!candidates.length) continue;
+
+    const scored = candidates
+      .map((c) => ({ ...c, _score: scoreSlskdCandidate(c, artist, title) }))
+      .filter((c) => c._score > 20 && !excluded.has(String(c.username || '').toLowerCase()))
+      .sort((a, b) => b._score - a._score);
+
+    const openTop = scored.find((c) => c.hasFreeUploadSlot && c.queueLength === 0);
+    if (openTop) {
+      bestOpen = openTop;
+      if (attempt >= 1 && (openTop.ext === 'FLAC' || openTop.bitRate >= 256 || openTop._score >= 120)) {
+        break;
+      }
+    }
+    if (!bestFallback && scored.length) {
+      const shortQ = scored.find((c) => c.queueLength <= 5);
+      if (shortQ) bestFallback = shortQ;
+    }
+  }
+
+  const chosen = bestOpen || bestFallback;
+  if (!chosen) {
+    return {
+      queued: false,
+      reason: totalFound > 0 ? `Found ${totalFound} files, but none matched cleanly with a short queue` : 'No Soulseek peers returned results for this track',
+      searchId: started.id,
+      query: cleanQuery,
+      totalFound,
+      slskdUrl: started.url
+    };
+  }
+
+  slskdDownloadHints.set(chosen.filename, { artist, title });
+  await enqueueSlskdDownload(base, chosen.username, chosen.filename, chosen.size);
+  const { _score, ...cleanFile } = chosen;
+  return {
+    queued: true,
+    file: cleanFile,
+    searchId: started.id,
+    query: cleanQuery,
+    totalFound,
+    slskdUrl: started.url
+  };
+}
+
+async function getSlskdDownloadStatus(baseUrl, username, filename) {
+  const users = await fetchSlskdDownloads(baseUrl);
+  for (const user of Array.isArray(users) ? users : []) {
+    if (username && user.username !== username) continue;
+    for (const dir of user.directories || []) {
+      for (const file of dir.files || []) {
+        if (file.filename === filename) {
+          const stateStr = String(file.state || '');
+          const low = stateStr.toLowerCase();
+          const completed = low.includes('succeeded') || (low.includes('completed') && !low.includes('errored') && !low.includes('cancelled') && !low.includes('rejected') && !low.includes('timedout'));
+          const failed = low.includes('errored') || low.includes('rejected') || low.includes('cancelled') || low.includes('timedout');
+          let organizedPath = null;
+          if (completed) {
+            organizedPath = organizeSlskdMusicFile(file.filename);
+          }
+          return {
+            found: true,
+            state: stateStr,
+            percentComplete: Math.round(Number(file.percentComplete || 0)),
+            averageSpeed: Number(file.averageSpeed || 0),
+            bytesTransferred: Number(file.bytesTransferred || 0),
+            size: Number(file.size || 0),
+            completed,
+            failed,
+            organized: Boolean(organizedPath)
+          };
+        }
+      }
+    }
+  }
+  return { found: false, state: 'Unknown', percentComplete: 0, completed: false, failed: false };
+}
+
 async function fetchSlskdDownloads(baseUrl) {
   const base = String(baseUrl || DEFAULT_SLSKD_URL || '').trim().replace(/\/+$/, '');
   if (!base) return [];
@@ -1100,7 +1346,7 @@ async function fetchSlskdDownloads(baseUrl) {
         });
       }
     );
-    req.setTimeout(6000, () => {
+    req.setTimeout(10000, () => {
       req.destroy();
       reject(new Error('Request timed out'));
     });
@@ -1125,7 +1371,7 @@ async function triggerAbsLibraryScan(absUrl, absToken) {
 const seenCompletedSlskdIds = new Set();
 let slskdWatcherInitialized = false;
 async function pollSlskdCompletedDownloads() {
-  if (!DEFAULT_SLSKD_URL || !DEFAULT_ABS_URL || !DEFAULT_ABS_TOKEN) return;
+  if (!DEFAULT_SLSKD_URL) return;
   try {
     const users = await fetchSlskdDownloads(DEFAULT_SLSKD_URL);
     let newBookCompleted = false;
@@ -1138,6 +1384,9 @@ async function pollSlskdCompletedDownloads() {
           if (seenCompletedSlskdIds.has(id)) continue;
           seenCompletedSlskdIds.add(id);
           if (slskdWatcherInitialized) {
+            if (/\.(flac|mp3|m4a|aac|ogg|opus|wav)$/i.test(String(f.filename || ''))) {
+              organizeSlskdMusicFile(f.filename);
+            }
             const fn = String(f.filename || '');
             const isBook = /\.(m4b|opus|mp3|m4a)$/i.test(fn) && (/audiobook|book|\.m4b$/i.test(fn) || Number(f.size || 0) > 25 * 1024 * 1024);
             if (isBook) newBookCompleted = true;
@@ -1146,7 +1395,7 @@ async function pollSlskdCompletedDownloads() {
       }
     }
     slskdWatcherInitialized = true;
-    if (newBookCompleted) {
+    if (newBookCompleted && DEFAULT_ABS_URL && DEFAULT_ABS_TOKEN) {
       await triggerAbsLibraryScan(DEFAULT_ABS_URL, DEFAULT_ABS_TOKEN);
       console.log('[Naviffy] Auto-triggered Audiobookshelf scan after Soulseek download completed');
     }
@@ -1207,14 +1456,43 @@ async function fetchLyrics(artist, title, album = '', duration = 0) {
   return result;
 }
 
-function loadPodcastStore() {
+const USERS_DATA_DIR = path.join(DATA_DIR, 'users');
+
+function sanitizeUsername(raw) {
+  const clean = String(raw || '').trim().toLowerCase().replace(/[^a-z0-9._-]/g, '_').slice(0, 64);
+  return clean || 'default';
+}
+
+function getReqUser(req, urlObj) {
+  return sanitizeUsername(req.headers['x-naviffy-user'] || urlObj.searchParams.get('user') || 'default');
+}
+
+function userDataPath(username, filename) {
+  const u = sanitizeUsername(username);
+  const dir = path.join(USERS_DATA_DIR, u);
+  fs.mkdirSync(dir, { recursive: true });
+  return path.join(dir, filename);
+}
+
+function loadPodcastStore(username = 'default', allowLegacyMigrate = false) {
+  const userFile = userDataPath(username, 'podcasts.json');
   try {
-    if (fs.existsSync(PODCASTS_FILE)) {
-      const parsed = JSON.parse(fs.readFileSync(PODCASTS_FILE, 'utf8'));
+    if (fs.existsSync(userFile)) {
+      const parsed = JSON.parse(fs.readFileSync(userFile, 'utf8'));
       return {
         subscriptions: Array.isArray(parsed.subscriptions) ? parsed.subscriptions : [],
         progress: parsed.progress && typeof parsed.progress === 'object' ? parsed.progress : {}
       };
+    }
+    // Migrate legacy single-user podcasts.json seamlessly for the owner/admin or default user
+    if ((allowLegacyMigrate || sanitizeUsername(username) === 'default') && fs.existsSync(PODCASTS_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(PODCASTS_FILE, 'utf8'));
+      const store = {
+        subscriptions: Array.isArray(parsed.subscriptions) ? parsed.subscriptions : [],
+        progress: parsed.progress && typeof parsed.progress === 'object' ? parsed.progress : {}
+      };
+      savePodcastStore(username, store);
+      return store;
     }
   } catch {
     // ignore corrupt/missing file
@@ -1222,11 +1500,1146 @@ function loadPodcastStore() {
   return { subscriptions: [], progress: {} };
 }
 
-function savePodcastStore(store) {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-  const tmp = `${PODCASTS_FILE}.tmp`;
+function savePodcastStore(username, store) {
+  if (typeof username === 'object' && store === undefined) {
+    store = username;
+    username = 'default';
+  }
+  const userFile = userDataPath(username, 'podcasts.json');
+  const tmp = `${userFile}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(store, null, 2), 'utf8');
-  fs.renameSync(tmp, PODCASTS_FILE);
+  fs.renameSync(tmp, userFile);
+}
+
+// --- 1-Click Full Album Lookup & Batch Soulseek Download ---
+async function lookupAlbumNameViaItunes(artist, title) {
+  const term = [artist, title].filter(Boolean).join(' ').trim();
+  if (!term) return '';
+  try {
+    const url = `https://itunes.apple.com/search?term=${encodeURIComponent(term)}&entity=song&limit=8`;
+    const parsed = new URL(url);
+    const data = await new Promise((resolve, reject) => {
+      const req = https.request(parsed, { method: 'GET', headers: { Accept: 'application/json' } }, (res) => {
+        let raw = '';
+        res.on('data', (c) => (raw += c.toString('utf8')));
+        res.on('end', () => {
+          try { resolve(JSON.parse(raw)); } catch { resolve({}); }
+        });
+      });
+      req.setTimeout(4000, () => { req.destroy(); reject(new Error('timeout')); });
+      req.on('error', reject);
+      req.end();
+    });
+    const results = Array.isArray(data?.results) ? data.results : [];
+    const artistLow = String(artist || '').toLowerCase();
+    const titleLow = String(title || '').toLowerCase();
+    const filtered = results.filter((r) => {
+      const col = String(r.collectionName || '');
+      if (!col || /\b(single|ep)\b/i.test(col) && Number(r.trackCount || 0) <= 3) return false;
+      if (/greatest hits|best of|essential|anthology|collection|now that/i.test(col)) return false;
+      const aMatch = !artistLow || String(r.artistName || '').toLowerCase().includes(artistLow.split(' ')[0]);
+      const tMatch = !titleLow || String(r.trackName || '').toLowerCase().includes(titleLow.split(' ')[0]);
+      return aMatch && tMatch;
+    });
+    const pick = filtered[0] || results.find((r) => Number(r.trackCount || 0) >= 5) || results[0];
+    if (!pick?.collectionName) return '';
+    return String(pick.collectionName)
+      .replace(/\s*\((deluxe|expanded|remaster|anniversary|bonus|special|collector)[^)]*\)/gi, '')
+      .replace(/\s*\[[^\]]*\]/g, '')
+      .trim();
+  } catch {
+    return '';
+  }
+}
+
+async function enqueueSlskdBatchDownload(baseUrl, username, files) {
+  const base = String(baseUrl || DEFAULT_SLSKD_URL || '').trim().replace(/\/+$/, '');
+  if (!base) throw new Error('No slskd URL configured');
+  const headers = await getSlskdAuthHeaders(base);
+  if (!headers) throw new Error('slskd credentials not configured');
+  const payload = files.map((f) => ({ filename: f.filename, size: Number(f.size || 0) }));
+  await postJson(
+    `${base}/api/v0/transfers/downloads/${encodeURIComponent(username)}`,
+    payload,
+    headers
+  );
+  return { queued: true, count: payload.length };
+}
+
+async function autoDownloadSlskdAlbum({ baseUrl, artist = '', title = '', album = '', dryRun = false }) {
+  const base = String(baseUrl || DEFAULT_SLSKD_URL || '').trim().replace(/\/+$/, '');
+  if (!base) throw new Error('No slskd URL configured');
+
+  let resolvedAlbum = String(album || '').trim();
+  if (!resolvedAlbum && artist && title) {
+    resolvedAlbum = await lookupAlbumNameViaItunes(artist, title);
+  }
+  const cleanArtist = cleanSlskdAutoQuery(artist, '');
+  const cleanAlbum = cleanSlskdAutoQuery('', resolvedAlbum);
+  const query = [cleanArtist, cleanAlbum || cleanSlskdAutoQuery('', title)].filter(Boolean).join(' ').trim();
+  if (!query) throw new Error('Artist or album query is required');
+
+  const started = await triggerSlskdSearch(base, query);
+  if (!started.started || !started.id) {
+    return { queued: false, reason: 'Could not start Soulseek search', query, album: resolvedAlbum };
+  }
+
+  let bestOpenGroup = null;
+  let bestFallbackGroup = null;
+  let totalFiles = 0;
+
+  const albumTokens = tokenizeSlskdText(resolvedAlbum);
+  const artistTokens = tokenizeSlskdText(artist);
+  const titleTokens = tokenizeSlskdText(title);
+  const reqLow = `${artist} ${resolvedAlbum} ${title}`.toLowerCase();
+
+  for (let attempt = 0; attempt < 12; attempt++) {
+    await new Promise((r) => setTimeout(r, attempt === 0 ? 2500 : 1500));
+    let candidates = [];
+    try {
+      candidates = await fetchSlskdRawCandidates(base, started.id);
+    } catch {
+      continue;
+    }
+    totalFiles = candidates.length;
+    if (!candidates.length) continue;
+
+    // Group by (username, directory)
+    const groups = new Map();
+    for (const c of candidates) {
+      const sz = Number(c.size || 0);
+      if (sz > 0 && (sz < 800000 || sz > 200000000)) continue;
+      const lastSep = Math.max(c.filename.lastIndexOf('\\'), c.filename.lastIndexOf('/'));
+      const dir = lastSep > 0 ? c.filename.slice(0, lastSep) : '';
+      const gkey = `${c.username}::${dir}`;
+      if (!groups.has(gkey)) {
+        groups.set(gkey, {
+          username: c.username,
+          dir,
+          dirName: dir.split(/[\\/]/).filter(Boolean).pop() || dir,
+          hasFreeUploadSlot: c.hasFreeUploadSlot,
+          queueLength: c.queueLength,
+          uploadSpeed: c.uploadSpeed,
+          files: []
+        });
+      }
+      groups.get(gkey).files.push(c);
+    }
+
+    const scoredGroups = [];
+    for (const g of groups.values()) {
+      const count = g.files.length;
+      if (count < 4 || count > 35) continue;
+      const dirLow = g.dir.toLowerCase();
+      let score = 0;
+
+      if (artistTokens.length) {
+        const aHits = artistTokens.filter((t) => dirLow.includes(t)).length;
+        if (aHits === 0) continue;
+        score += (aHits / artistTokens.length) * 35;
+      }
+      if (albumTokens.length) {
+        const alHits = albumTokens.filter((t) => dirLow.includes(t)).length;
+        if (alHits / albumTokens.length < 0.5) continue;
+        score += (alHits / albumTokens.length) * 50;
+      }
+      if (titleTokens.length) {
+        const hasRequestedSong = g.files.some((f) => {
+          const sn = f.shortName.toLowerCase();
+          return titleTokens.filter((t) => sn.includes(t)).length / titleTokens.length >= 0.6;
+        });
+        if (hasRequestedSong) score += 25;
+      }
+
+      for (const bad of ['karaoke', 'instrumental', 'tribute', 'cover', 'live', 'bootleg', 'greatest hits', 'best of']) {
+        if (dirLow.includes(bad) && !reqLow.includes(bad)) score -= 35;
+      }
+
+      const flacRatio = g.files.filter((f) => f.ext === 'FLAC').length / count;
+      const hiMp3Ratio = g.files.filter((f) => f.bitRate >= 256).length / count;
+      if (flacRatio >= 0.8) score += 30;
+      else if (hiMp3Ratio >= 0.8) score += 22;
+      else score += 10;
+
+      if (g.hasFreeUploadSlot && g.queueLength === 0) score += 35;
+      else if (g.hasFreeUploadSlot) score += 15;
+      else if (g.queueLength <= 3) score += 5;
+      else score -= Math.min(30, g.queueLength * 5);
+
+      score += Math.min(12, count);
+      score += Math.min(12, Math.log10(Math.max(1, g.uploadSpeed || 1)) * 2);
+
+      if (score > 45) {
+        scoredGroups.push({ ...g, _score: score, format: flacRatio >= 0.8 ? 'FLAC' : hiMp3Ratio >= 0.8 ? 'MP3 320k' : g.files[0].ext });
+      }
+    }
+
+    scoredGroups.sort((a, b) => b._score - a._score);
+    const openTop = scoredGroups.find((g) => g.hasFreeUploadSlot && g.queueLength === 0);
+    if (openTop) {
+      bestOpenGroup = openTop;
+      if (attempt >= 1 && (openTop.format === 'FLAC' || openTop._score >= 130)) break;
+    }
+    if (!bestFallbackGroup && scoredGroups.length) {
+      const shortQ = scoredGroups.find((g) => g.queueLength <= 5);
+      if (shortQ) bestFallbackGroup = shortQ;
+    }
+  }
+
+  const chosen = bestOpenGroup || bestFallbackGroup;
+  if (!chosen) {
+    return {
+      queued: false,
+      album: resolvedAlbum,
+      query,
+      totalFiles,
+      reason: resolvedAlbum
+        ? `No complete album folder found on Soulseek for "${resolvedAlbum}"`
+        : 'Could not find a complete album folder on Soulseek'
+    };
+  }
+
+  // Deduplicate by shortName and sort naturally
+  const uniqueFiles = [];
+  const seenNames = new Set();
+  for (const f of chosen.files.sort((a, b) => a.shortName.localeCompare(b.shortName))) {
+    if (seenNames.has(f.shortName)) continue;
+    seenNames.add(f.shortName);
+    uniqueFiles.push(f);
+  }
+
+  const tracksToQueue = uniqueFiles.filter((f) => {
+    const stem = f.shortName.replace(/\.[^.]+$/, '').replace(/^\d+[\s._-]+/, '');
+    return !findExistingLibraryTrack(artist, stem);
+  });
+  const skippedExisting = uniqueFiles.length - tracksToQueue.length;
+  if (!dryRun && tracksToQueue.length === 0) {
+    return {
+      queued: false,
+      alreadyInLibrary: true,
+      album: resolvedAlbum || chosen.dirName,
+      trackCount: 0,
+      skippedExisting,
+      reason: `All ${uniqueFiles.length} tracks from "${resolvedAlbum || chosen.dirName}" are already in your library`
+    };
+  }
+
+  if (!dryRun) {
+    for (const f of tracksToQueue) {
+      slskdDownloadHints.set(f.filename, { artist, title: f.shortName });
+    }
+    await enqueueSlskdBatchDownload(base, chosen.username, tracksToQueue);
+  }
+
+  return {
+    queued: !dryRun,
+    dryRun,
+    album: resolvedAlbum || chosen.dirName,
+    dirName: chosen.dirName,
+    username: chosen.username,
+    format: chosen.format,
+    trackCount: uniqueFiles.length,
+    query,
+    slskdUrl: started.url
+  };
+}
+
+// --- Soulseek Downloads Drawer Helpers ---
+function slskdDeleteRequest(urlStr, headers = {}) {
+  return new Promise((resolve, reject) => {
+    const parsed = new URL(urlStr);
+    const client = parsed.protocol === 'https:' ? https : http;
+    const req = client.request(
+      parsed,
+      { method: 'DELETE', headers: { Accept: 'application/json', ...headers } },
+      (res) => {
+        let raw = '';
+        res.on('data', (c) => (raw += c.toString('utf8')));
+        res.on('end', () => {
+          if (res.statusCode >= 200 && res.statusCode < 300) return resolve({ ok: true, status: res.statusCode });
+          return reject(new Error(`HTTP ${res.statusCode}: ${raw.slice(0, 120)}`));
+        });
+      }
+    );
+    req.setTimeout(8000, () => {
+      req.destroy();
+      reject(new Error('Request timed out'));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+async function listSlskdTransfers(baseUrl) {
+  const users = await fetchSlskdDownloads(baseUrl);
+  const items = [];
+  for (const user of Array.isArray(users) ? users : []) {
+    for (const dir of user.directories || []) {
+      for (const file of dir.files || []) {
+        const stateStr = String(file.state || '');
+        const low = stateStr.toLowerCase();
+        const failed = low.includes('errored') || low.includes('rejected') || low.includes('cancelled') || low.includes('timedout');
+        const completed = !failed && (low.includes('succeeded') || low.includes('completed'));
+        const active = !completed && !failed && (low.includes('inprogress') || low.includes('initializing'));
+        const queued = !completed && !failed && !active;
+        const fn = String(file.filename || '');
+        const shortName = fn.split(/[\\/]/).pop() || fn;
+        items.push({
+          id: file.id || '',
+          username: user.username || '',
+          filename: fn,
+          shortName,
+          size: Number(file.size || 0),
+          bytesTransferred: Number(file.bytesTransferred || 0),
+          percentComplete: Math.round(Number(file.percentComplete || 0)),
+          averageSpeed: Number(file.averageSpeed || 0),
+          state: stateStr,
+          active,
+          queued,
+          completed,
+          failed,
+          requestedAt: file.requestedAt || file.enqueuedAt || ''
+        });
+      }
+    }
+  }
+  const rank = (x) => (x.active ? 0 : x.queued ? 1 : x.failed ? 2 : 3);
+  items.sort((a, b) => {
+    if (rank(a) !== rank(b)) return rank(a) - rank(b);
+    return String(b.requestedAt || '').localeCompare(String(a.requestedAt || ''));
+  });
+  return {
+    transfers: items.slice(0, 50),
+    activeCount: items.filter((x) => x.active || x.queued).length
+  };
+}
+
+async function cancelSlskdTransfer(baseUrl, username, id) {
+  const base = String(baseUrl || DEFAULT_SLSKD_URL || '').trim().replace(/\/+$/, '');
+  if (!base) throw new Error('No slskd URL configured');
+  const headers = await getSlskdAuthHeaders(base);
+  if (!headers) throw new Error('slskd credentials not configured');
+  await slskdDeleteRequest(
+    `${base}/api/v0/transfers/downloads/${encodeURIComponent(username)}/${encodeURIComponent(id)}?remove=true`,
+    headers
+  );
+  return { ok: true };
+}
+
+async function clearCompletedSlskdTransfers(baseUrl) {
+  const base = String(baseUrl || DEFAULT_SLSKD_URL || '').trim().replace(/\/+$/, '');
+  if (!base) throw new Error('No slskd URL configured');
+  const headers = await getSlskdAuthHeaders(base);
+  if (!headers) throw new Error('slskd credentials not configured');
+  await slskdDeleteRequest(`${base}/api/v0/transfers/downloads/all/completed`, headers);
+  return { ok: true };
+}
+
+// --- SeatGeek Live Artist Tour Dates Lookup ---
+const tourDatesCache = new Map();
+
+function httpsGetJson(urlStr, timeoutMs = 8000) {
+  return new Promise((resolve, reject) => {
+    const parsed = new URL(urlStr);
+    const client = parsed.protocol === 'https:' ? https : http;
+    const req = client.request(
+      parsed,
+      { method: 'GET', headers: { Accept: 'application/json', 'User-Agent': 'Naviffy/1.0' } },
+      (res) => {
+        let raw = '';
+        res.on('data', (c) => (raw += c.toString('utf8')));
+        res.on('end', () => {
+          if (res.statusCode < 200 || res.statusCode >= 300) {
+            return reject(new Error(`HTTP ${res.statusCode}`));
+          }
+          try {
+            resolve(raw ? JSON.parse(raw) : {});
+          } catch (e) {
+            reject(e);
+          }
+        });
+      }
+    );
+    req.setTimeout(timeoutMs, () => {
+      req.destroy();
+      reject(new Error('Request timed out'));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+async function fetchArtistTourDates(rawArtist) {
+  const artist = String(rawArtist || '')
+    .replace(/\b(feat\.?|ft\.?|featuring|with)\s+.*$/i, '')
+    .replace(/\s*[,;/]\s*.*$/, '')
+    .trim();
+  if (!artist) throw new Error('Artist name is required');
+  if (!SEATGEEK_CLIENT_ID) {
+    return { configured: false, artist, events: [], totalUpcoming: 0, nearBostonCount: 0 };
+  }
+
+  const cacheKey = artist.toLowerCase();
+  const cached = tourDatesCache.get(cacheKey);
+  if (cached && Date.now() - cached.ts < 15 * 60 * 1000) {
+    return cached.data;
+  }
+
+  const perfUrl = `https://api.seatgeek.com/2/performers?q=${encodeURIComponent(artist)}&client_id=${encodeURIComponent(SEATGEEK_CLIENT_ID)}&per_page=8`;
+  const perfData = await httpsGetJson(perfUrl);
+  const performers = Array.isArray(perfData?.performers) ? perfData.performers : [];
+
+  const norm = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+  const targetNorm = norm(artist);
+  let performer =
+    performers.find((p) => norm(p.name) === targetNorm) ||
+    performers.find((p) => p.type === 'band' && norm(p.name).includes(targetNorm)) ||
+    performers.find((p) => p.type === 'band') ||
+    performers[0] ||
+    null;
+
+  if (!performer) {
+    const empty = { configured: true, artist, matchedName: artist, image: '', performerUrl: '', totalUpcoming: 0, nearBostonCount: 0, events: [] };
+    tourDatesCache.set(cacheKey, { ts: Date.now(), data: empty });
+    return empty;
+  }
+
+  const evUrl = `https://api.seatgeek.com/2/events?performers.id=${encodeURIComponent(performer.id)}&client_id=${encodeURIComponent(SEATGEEK_CLIENT_ID)}&per_page=50&sort=datetime_utc.asc`;
+  const evData = await httpsGetJson(evUrl);
+  const rawEvents = Array.isArray(evData?.events) ? evData.events : [];
+  const NEW_ENGLAND = new Set(['MA', 'NH', 'RI', 'CT', 'ME', 'VT']);
+
+  const events = rawEvents.map((e) => {
+    const v = e.venue || {};
+    const state = String(v.state || '').toUpperCase();
+    const isNearBoston = NEW_ENGLAND.has(state);
+    return {
+      id: e.id,
+      title: String(e.short_title || e.title || performer.name),
+      dateLocal: String(e.datetime_local || ''),
+      date: String(e.datetime_local || '').slice(0, 10),
+      timeTbd: Boolean(e.time_tbd),
+      venue: String(v.name || ''),
+      city: String(v.city || ''),
+      state,
+      country: String(v.country || ''),
+      displayLocation: String(v.display_location || [v.city, state].filter(Boolean).join(', ')),
+      url: String(e.url || performer.url || ''),
+      lowestPrice: e.stats?.lowest_price ? Number(e.stats.lowest_price) : null,
+      isNearBoston
+    };
+  });
+
+  const result = {
+    configured: true,
+    artist,
+    matchedName: String(performer.name || artist),
+    image: String(performer.image || performer.images?.huge || ''),
+    performerUrl: String(performer.url || ''),
+    totalUpcoming: Number(performer.num_upcoming_events || events.length),
+    nearBostonCount: events.filter((e) => e.isNearBoston).length,
+    events
+  };
+
+  if (tourDatesCache.size >= 80) {
+    tourDatesCache.delete(tourDatesCache.keys().next().value);
+  }
+  tourDatesCache.set(cacheKey, { ts: Date.now(), data: result });
+  return result;
+}
+
+// --- Greater Boston Live Shows (BostonShows.org + SeatGeek Boston) ---
+let bostonShowsCache = { ts: 0, data: null };
+
+function decodeHtmlEntitiesBasic(str) {
+  return String(str || '')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&#x27;/g, "'")
+    .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n)))
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function fetchBostonShowsOrg(maxDays = 10) {
+  return new Promise((resolve) => {
+    const today = new Date();
+    const todayIso = today.toISOString().slice(0, 10);
+    const cutoff = new Date(today.getTime() + maxDays * 86400000).toISOString().slice(0, 10);
+    let raw = '';
+    const req = https.request(
+      'https://bostonshows.org/',
+      { method: 'GET', headers: { 'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)' } },
+      (res) => {
+        if (res.statusCode < 200 || res.statusCode >= 300) {
+          res.resume();
+          return resolve([]);
+        }
+        res.setEncoding('utf8');
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          try { req.destroy(); } catch {}
+          const events = [];
+          const dayRegex = /data-date="(\d{4}-\d{2}-\d{2})"([\s\S]*?)(?=<div[^>]+data-date="\d{4}-\d{2}-\d{2}"|$)/g;
+          let dm;
+          while ((dm = dayRegex.exec(raw)) !== null) {
+            const date = dm[1];
+            if (date < todayIso) continue;
+            if (date > cutoff) break;
+            const block = dm[2];
+            const rowRe = /<tr class="event"([\s\S]*?)<\/tr>/g;
+            let rm;
+            while ((rm = rowRe.exec(block)) !== null) {
+              const rowHtml = rm[1];
+              const attr = (name) => {
+                const m = rowHtml.match(new RegExp(`data-${name}="([^"]*)"`));
+                return m ? decodeHtmlEntitiesBasic(m[1]) : '';
+              };
+              const timeM = rowHtml.match(/<td class="event-start">([\s\S]*?)<\/td>/);
+              const titleM = rowHtml.match(/<div class="event-title">[\s\S]*?<a[^>]*href="([^"]*)"[^>]*>([\s\S]*?)<\/a>/);
+              const titleFallbackM = !titleM ? rowHtml.match(/<div class="event-title">([\s\S]*?)<\/div>/) : null;
+              const title = decodeHtmlEntitiesBasic(
+                titleM ? titleM[2].replace(/<[^>]+>/g, '') : titleFallbackM ? titleFallbackM[1].replace(/<[^>]+>/g, '') : ''
+              );
+              if (!title) continue;
+              const url = titleM ? decodeHtmlEntitiesBasic(titleM[1]) : 'https://bostonshows.org/';
+              events.push({
+                source: 'bostonshows',
+                date,
+                time: timeM ? decodeHtmlEntitiesBasic(timeM[1].replace(/<[^>]+>/g, '')) : '',
+                title,
+                venue: attr('venue'),
+                city: attr('city') || 'Boston',
+                genre: attr('genre'),
+                ages: attr('ages'),
+                url,
+                lowestPrice: null
+              });
+              if (events.length >= 250) break;
+            }
+            if (events.length >= 250) break;
+          }
+          resolve(events);
+        };
+        res.on('data', (chunk) => {
+          raw += chunk;
+          // Stop streaming once we have passed our cutoff date or ~1.4MB
+          if (raw.length > 1400000 || raw.includes(`data-date="${cutoff}"`)) {
+            finish();
+          }
+        });
+        res.on('end', finish);
+      }
+    );
+    req.setTimeout(10000, () => {
+      try { req.destroy(); } catch {}
+      resolve([]);
+    });
+    req.on('error', () => resolve([]));
+    req.end();
+  });
+}
+
+async function fetchSeatGeekBostonShows(maxDays = 10) {
+  if (!SEATGEEK_CLIENT_ID) return [];
+  const now = new Date();
+  const cutoff = new Date(now.getTime() + maxDays * 86400000).toISOString().slice(0, 10);
+  try {
+    const url = `https://api.seatgeek.com/2/events?taxonomies.name=concert&lat=42.4793&lon=-71.1523&range=25mi&per_page=60&sort=datetime_utc.asc&client_id=${encodeURIComponent(SEATGEEK_CLIENT_ID)}`;
+    const data = await httpsGetJson(url, 8000);
+    return (Array.isArray(data?.events) ? data.events : [])
+      .map((e) => {
+        const v = e.venue || {};
+        const date = String(e.datetime_local || '').slice(0, 10);
+        const hhmm = String(e.datetime_local || '').slice(11, 16);
+        return {
+          source: 'seatgeek',
+          date,
+          time: e.time_tbd ? '' : hhmm,
+          title: String(e.short_title || e.title || ''),
+          venue: String(v.name || ''),
+          city: String(v.city || 'Boston'),
+          genre: '',
+          ages: '',
+          url: String(e.url || ''),
+          lowestPrice: e.stats?.lowest_price ? Number(e.stats.lowest_price) : null
+        };
+      })
+      .filter((e) => e.title && e.date && e.date <= cutoff);
+  } catch {
+    return [];
+  }
+}
+
+async function getBostonAreaShows(force = false) {
+  if (!force && bostonShowsCache.data && Date.now() - bostonShowsCache.ts < 60 * 60 * 1000) {
+    return bostonShowsCache.data;
+  }
+  const [localClub, seatgeek] = await Promise.all([
+    fetchBostonShowsOrg(10),
+    fetchSeatGeekBostonShows(10)
+  ]);
+  const combined = [...localClub, ...seatgeek].sort((a, b) => a.date.localeCompare(b.date));
+  const result = {
+    updatedAt: new Date().toISOString(),
+    counts: {
+      total: combined.length,
+      bostonshows: localClub.length,
+      seatgeek: seatgeek.length
+    },
+    events: combined
+  };
+  bostonShowsCache = { ts: Date.now(), data: result };
+  return result;
+}
+
+// --- Multi-City Local Shows (Geocoding + SeatGeek + BostonShows.org for Greater Boston) ---
+const localShowsByCityCache = new Map();
+const cityGeoCache = new Map();
+
+const PRESET_CITY_COORDS = {
+  'boston, ma': { lat: 42.3601, lon: -71.0589, label: 'Boston, MA', isBoston: true },
+  'boston': { lat: 42.3601, lon: -71.0589, label: 'Boston, MA', isBoston: true },
+  'woburn, ma': { lat: 42.4793, lon: -71.1523, label: 'Woburn / Boston, MA', isBoston: true },
+  'cambridge, ma': { lat: 42.3736, lon: -71.1097, label: 'Cambridge / Boston, MA', isBoston: true },
+  'somerville, ma': { lat: 42.3876, lon: -71.0995, label: 'Somerville / Boston, MA', isBoston: true },
+  'new york, ny': { lat: 40.7128, lon: -74.006, label: 'New York, NY', isBoston: false },
+  'nyc': { lat: 40.7128, lon: -74.006, label: 'New York, NY', isBoston: false },
+  'providence, ri': { lat: 41.824, lon: -71.4128, label: 'Providence, RI', isBoston: false },
+  'portland, me': { lat: 43.6591, lon: -70.2568, label: 'Portland, ME', isBoston: false },
+  'nashville, tn': { lat: 36.1627, lon: -86.7816, label: 'Nashville, TN', isBoston: false },
+  'austin, tx': { lat: 30.2672, lon: -97.7431, label: 'Austin, TX', isBoston: false },
+  'chicago, il': { lat: 41.8781, lon: -87.6298, label: 'Chicago, IL', isBoston: false },
+  'los angeles, ca': { lat: 34.0522, lon: -118.2437, label: 'Los Angeles, CA', isBoston: false },
+  'san francisco, ca': { lat: 37.7749, lon: -122.4194, label: 'San Francisco, CA', isBoston: false },
+  'seattle, wa': { lat: 47.6062, lon: -122.3321, label: 'Seattle, WA', isBoston: false },
+  'denver, co': { lat: 39.7392, lon: -104.9903, label: 'Denver, CO', isBoston: false },
+  'miami, fl': { lat: 25.7617, lon: -80.1918, label: 'Miami, FL', isBoston: false },
+  'philadelphia, pa': { lat: 39.9526, lon: -75.1652, label: 'Philadelphia, PA', isBoston: false },
+  'washington, dc': { lat: 38.9072, lon: -77.0369, label: 'Washington, DC', isBoston: false }
+};
+
+function isGreaterBostonCoords(lat, lon) {
+  const dLat = lat - 42.3601;
+  const dLon = lon - (-71.0589);
+  return Math.sqrt(dLat * dLat + dLon * dLon) < 0.35;
+}
+
+async function geocodeCity(rawCity) {
+  const q = String(rawCity || 'Boston, MA').trim() || 'Boston, MA';
+  const key = q.toLowerCase();
+  if (PRESET_CITY_COORDS[key]) return PRESET_CITY_COORDS[key];
+  if (cityGeoCache.has(key)) return cityGeoCache.get(key);
+
+  const url = `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(q)}&format=json&limit=1&addressdetails=1`;
+  const list = await httpsGetJson(url, 8000);
+  const first = Array.isArray(list) ? list[0] : null;
+  if (!first || !first.lat || !first.lon) {
+    throw new Error(`Could not find city "${q}"`);
+  }
+  const lat = Number(first.lat);
+  const lon = Number(first.lon);
+  const addr = first.address || {};
+  const cityName = addr.city || addr.town || addr.village || addr.municipality || first.name || q;
+  const st = addr.state_code || addr.state || addr.country_code?.toUpperCase() || '';
+  const label = st && !String(cityName).toLowerCase().includes(String(st).toLowerCase()) ? `${cityName}, ${st}` : String(cityName);
+  const res = { lat, lon, label, isBoston: isGreaterBostonCoords(lat, lon) };
+  cityGeoCache.set(key, res);
+  return res;
+}
+
+async function fetchSeatGeekCityShows(lat, lon, maxDays = 14) {
+  if (!SEATGEEK_CLIENT_ID) return [];
+  const now = new Date();
+  const cutoff = new Date(now.getTime() + maxDays * 86400000).toISOString().slice(0, 10);
+  try {
+    const url = `https://api.seatgeek.com/2/events?taxonomies.name=concert&lat=${encodeURIComponent(lat)}&lon=${encodeURIComponent(lon)}&range=25mi&per_page=80&sort=datetime_utc.asc&client_id=${encodeURIComponent(SEATGEEK_CLIENT_ID)}`;
+    const data = await httpsGetJson(url, 8000);
+    return (Array.isArray(data?.events) ? data.events : [])
+      .map((e) => {
+        const v = e.venue || {};
+        const date = String(e.datetime_local || '').slice(0, 10);
+        const hhmm = String(e.datetime_local || '').slice(11, 16);
+        return {
+          source: 'seatgeek',
+          date,
+          time: e.time_tbd ? '' : hhmm,
+          title: String(e.short_title || e.title || ''),
+          venue: String(v.name || ''),
+          city: String(v.city || ''),
+          genre: '',
+          ages: '',
+          url: String(e.url || ''),
+          lowestPrice: e.stats?.lowest_price ? Number(e.stats.lowest_price) : null
+        };
+      })
+      .filter((e) => e.title && e.date && e.date <= cutoff);
+  } catch {
+    return [];
+  }
+}
+
+async function getLocalShowsForCity(rawCity = 'Boston, MA', force = false) {
+  const geo = await geocodeCity(rawCity);
+  const ckey = `${geo.lat.toFixed(2)},${geo.lon.toFixed(2)}`;
+  const cached = localShowsByCityCache.get(ckey);
+  if (!force && cached && Date.now() - cached.ts < 30 * 60 * 1000) {
+    return cached.data;
+  }
+
+  const [localClub, seatgeek] = await Promise.all([
+    geo.isBoston ? fetchBostonShowsOrg(10) : Promise.resolve([]),
+    fetchSeatGeekCityShows(geo.lat, geo.lon, geo.isBoston ? 10 : 14)
+  ]);
+
+  const combined = [...localClub, ...seatgeek].sort((a, b) => a.date.localeCompare(b.date));
+  const result = {
+    city: geo.label,
+    isBoston: geo.isBoston,
+    updatedAt: new Date().toISOString(),
+    counts: {
+      total: combined.length,
+      bostonshows: localClub.length,
+      seatgeek: seatgeek.length
+    },
+    events: combined
+  };
+  if (localShowsByCityCache.size >= 30) {
+    localShowsByCityCache.delete(localShowsByCityCache.keys().next().value);
+  }
+  localShowsByCityCache.set(ckey, { ts: Date.now(), data: result });
+  return result;
+}
+
+// --- Gemini AI Mood / Vibe Playlist Generator ---
+async function generateAiPlaylist({ prompt, count = 15, libraryArtists = [] }) {
+  if (!GEMINI_API_KEY) {
+    throw new Error('GEMINI_API_KEY is not configured on the server');
+  }
+  const cleanPrompt = String(prompt || '').trim();
+  if (!cleanPrompt) throw new Error('Mood or vibe prompt is required');
+  const targetCount = Math.max(5, Math.min(25, Number(count) || 15));
+
+  const libHint = Array.isArray(libraryArtists) && libraryArtists.length
+    ? `\nThe user's personal music library includes artists such as: ${libraryArtists.slice(0, 45).join(', ')}. Include ~40-50% fitting songs from these artists when they match the vibe, and ~50-60% great complementary discovery tracks.`
+    : '';
+
+  const systemPrompt = `You are a master music curator building a cohesive, real-world playlist.
+Given the user's mood/vibe prompt, return STRICT JSON matching this schema:
+{
+  "name": "Short evocative playlist name (3-5 words)",
+  "description": "One-sentence mood summary",
+  "tracks": [
+    { "artist": "Exact Artist Name", "title": "Exact Song Title", "reason": "Short 5-8 word vibe note" }
+  ]
+}
+Rules:
+- Return exactly ${targetCount} real, well-known or critically acclaimed songs that genuinely exist.
+- Avoid repeating the same artist more than twice.
+- Use clean standard artist and song titles (no "(Remastered)" suffixes).${libHint}
+
+User prompt: "${cleanPrompt}"`;
+
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-lite-latest:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`;
+  const body = {
+    contents: [{ parts: [{ text: systemPrompt }] }],
+    generationConfig: {
+      temperature: 0.85,
+      responseMimeType: 'application/json'
+    }
+  };
+
+  const res = await postJson(url, body);
+  const rawText = res?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+  if (!rawText) throw new Error('Empty response from Gemini');
+
+  const jsonMatch = rawText.match(/\{[\s\S]*\}/);
+  const parsed = JSON.parse(jsonMatch ? jsonMatch[0] : rawText);
+  const tracks = Array.isArray(parsed.tracks)
+    ? parsed.tracks
+        .filter((t) => t && t.artist && t.title)
+        .map((t) => ({
+          artist: String(t.artist).trim(),
+          title: String(t.title).trim(),
+          reason: String(t.reason || '').trim()
+        }))
+    : [];
+  if (!tracks.length) throw new Error('Gemini did not return any tracks');
+  return {
+    name: String(parsed.name || cleanPrompt).trim(),
+    description: String(parsed.description || '').trim(),
+    tracks
+  };
+}
+
+// --- Per-User Radio History Store (Cross-Device Sync) ---
+function loadRadioHistoryStore(username) {
+  const userFile = userDataPath(username, 'radio-history.json');
+  try {
+    if (fs.existsSync(userFile)) {
+      const parsed = JSON.parse(fs.readFileSync(userFile, 'utf8'));
+      return Array.isArray(parsed.history) ? parsed.history : [];
+    }
+  } catch {
+    // ignore corrupt file
+  }
+  return [];
+}
+
+function saveRadioHistoryStore(username, history) {
+  const userFile = userDataPath(username, 'radio-history.json');
+  const tmp = `${userFile}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify({ history: history.slice(0, 50) }, null, 2), 'utf8');
+  fs.renameSync(tmp, userFile);
+}
+
+function mergeRadioHistoryEntries(existing, incoming) {
+  const combined = [...(Array.isArray(incoming) ? incoming : []), ...(Array.isArray(existing) ? existing : [])];
+  combined.sort((a, b) => Number(b?.ts || 0) - Number(a?.ts || 0));
+  const out = [];
+  const seen = new Set();
+  for (const item of combined) {
+    if (!item || !item.title) continue;
+    const key = `${String(item.artist || '').trim().toLowerCase()}::${String(item.title || '').trim().toLowerCase()}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({
+      title: String(item.title).trim(),
+      artist: String(item.artist || '').trim(),
+      raw: String(item.raw || (item.artist ? `${item.artist} - ${item.title}` : item.title)).trim(),
+      station: String(item.station || 'Live Radio').trim(),
+      ts: Number(item.ts || Date.now())
+    });
+    if (out.length >= 50) break;
+  }
+  return out;
+}
+
+// --- Zero-Dependency Audio Tag Reader (FLAC Vorbis Comments + MP3 ID3v2/v1) & Music Auto-Organizer ---
+const organizedSlskdPaths = new Set();
+const slskdDownloadHints = new Map(); // filename -> { artist, title }
+
+function sanitizeFsSegment(str, fallback = 'Unknown') {
+  const cleaned = String(str || '')
+    .replace(/[\\/:*?"<>|\u0000-\u001f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .replace(/^\.+|\.+$/g, '')
+    .trim();
+  return cleaned ? cleaned.slice(0, 120) : fallback;
+}
+
+function decodeId3Text(buf) {
+  if (!buf || !buf.length) return '';
+  const enc = buf[0];
+  const payload = buf.subarray(1);
+  let text = '';
+  if (enc === 0) {
+    text = payload.toString('latin1');
+  } else if (enc === 3) {
+    text = payload.toString('utf8');
+  } else if (enc === 1 || enc === 2) {
+    let data = payload;
+    let isBE = enc === 2;
+    if (data.length >= 2) {
+      if (data[0] === 0xff && data[1] === 0xfe) {
+        isBE = false;
+        data = data.subarray(2);
+      } else if (data[0] === 0xfe && data[1] === 0xff) {
+        isBE = true;
+        data = data.subarray(2);
+      }
+    }
+    if (isBE) {
+      const swapped = Buffer.allocUnsafe(data.length - (data.length % 2));
+      for (let i = 0; i + 1 < data.length; i += 2) {
+        swapped[i] = data[i + 1];
+        swapped[i + 1] = data[i];
+      }
+      text = swapped.toString('utf16le');
+    } else {
+      text = data.subarray(0, data.length - (data.length % 2)).toString('utf16le');
+    }
+  } else {
+    text = buf.toString('utf8');
+  }
+  return text.replace(/\u0000/g, '').trim();
+}
+
+function readAudioTags(filePath) {
+  const tags = { artist: '', albumArtist: '', album: '', title: '' };
+  let fd;
+  try {
+    const stat = fs.statSync(filePath);
+    if (!stat.isFile() || stat.size < 128) return tags;
+    fd = fs.openSync(filePath, 'r');
+    const headLen = Math.min(stat.size, 262144);
+    const buf = Buffer.alloc(headLen);
+    fs.readSync(fd, buf, 0, headLen, 0);
+
+    // FLAC Vorbis Comments
+    if (buf.subarray(0, 4).toString('ascii') === 'fLaC') {
+      let pos = 4;
+      while (pos + 4 <= buf.length) {
+        const header = buf[pos];
+        const isLast = (header & 0x80) !== 0;
+        const blockType = header & 0x7f;
+        const blockLen = (buf[pos + 1] << 16) | (buf[pos + 2] << 8) | buf[pos + 3];
+        pos += 4;
+        if (blockType === 4 && pos + blockLen <= buf.length) {
+          let p = pos;
+          const vendorLen = buf.readUInt32LE(p);
+          p += 4 + vendorLen;
+          if (p + 4 <= pos + blockLen) {
+            const count = buf.readUInt32LE(p);
+            p += 4;
+            for (let i = 0; i < count && p + 4 <= pos + blockLen; i++) {
+              const len = buf.readUInt32LE(p);
+              p += 4;
+              if (p + len > pos + blockLen) break;
+              const entry = buf.subarray(p, p + len).toString('utf8');
+              p += len;
+              const eq = entry.indexOf('=');
+              if (eq > 0) {
+                const k = entry.slice(0, eq).toUpperCase();
+                const v = entry.slice(eq + 1).trim();
+                if (k === 'ARTIST' && !tags.artist) tags.artist = v;
+                else if ((k === 'ALBUMARTIST' || k === 'ALBUM_ARTIST') && !tags.albumArtist) tags.albumArtist = v;
+                else if (k === 'ALBUM' && !tags.album) tags.album = v;
+                else if (k === 'TITLE' && !tags.title) tags.title = v;
+              }
+            }
+          }
+          break;
+        }
+        pos += blockLen;
+        if (isLast) break;
+      }
+      return tags;
+    }
+
+    // MP3 ID3v2
+    if (buf.subarray(0, 3).toString('ascii') === 'ID3' && buf.length >= 10) {
+      const ver = buf[3];
+      const tagSize = ((buf[6] & 0x7f) << 21) | ((buf[7] & 0x7f) << 14) | ((buf[8] & 0x7f) << 7) | (buf[9] & 0x7f);
+      const end = Math.min(buf.length, 10 + tagSize);
+      let pos = 10;
+      if ((buf[5] & 0x40) !== 0 && pos + 4 <= end) {
+        const extSize = ver === 4
+          ? ((buf[pos] & 0x7f) << 21) | ((buf[pos + 1] & 0x7f) << 14) | ((buf[pos + 2] & 0x7f) << 7) | (buf[pos + 3] & 0x7f)
+          : buf.readUInt32BE(pos);
+        pos += extSize;
+      }
+      while (pos + 10 <= end) {
+        const frameId = buf.subarray(pos, pos + 4).toString('ascii');
+        if (!/^[A-Z0-9]{4}$/.test(frameId)) break;
+        const fSize = ver === 4
+          ? ((buf[pos + 4] & 0x7f) << 21) | ((buf[pos + 5] & 0x7f) << 14) | ((buf[pos + 6] & 0x7f) << 7) | (buf[pos + 7] & 0x7f)
+          : buf.readUInt32BE(pos + 4);
+        pos += 10;
+        if (fSize <= 0 || pos + fSize > end) break;
+        if (['TPE1', 'TPE2', 'TALB', 'TIT2'].includes(frameId)) {
+          const val = decodeId3Text(buf.subarray(pos, pos + fSize));
+          if (frameId === 'TPE1' && !tags.artist) tags.artist = val;
+          else if (frameId === 'TPE2' && !tags.albumArtist) tags.albumArtist = val;
+          else if (frameId === 'TALB' && !tags.album) tags.album = val;
+          else if (frameId === 'TIT2' && !tags.title) tags.title = val;
+        }
+        pos += fSize;
+      }
+    }
+
+    // ID3v1 fallback if artist/album still empty
+    if (!tags.artist || !tags.album) {
+      const tail = Buffer.alloc(128);
+      fs.readSync(fd, tail, 0, 128, stat.size - 128);
+      if (tail.subarray(0, 3).toString('ascii') === 'TAG') {
+        if (!tags.title) tags.title = tail.subarray(3, 33).toString('latin1').replace(/\u0000/g, '').trim();
+        if (!tags.artist) tags.artist = tail.subarray(33, 63).toString('latin1').replace(/\u0000/g, '').trim();
+        if (!tags.album) tags.album = tail.subarray(63, 93).toString('latin1').replace(/\u0000/g, '').trim();
+      }
+    }
+  } catch {
+    // ignore tag parse failures
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch {}
+    }
+  }
+  return tags;
+}
+
+// --- Library Duplicate Index & Prevention ---
+let musicIndexCache = { ts: 0, byArtistTitle: new Map() };
+
+function normDedupKey(str) {
+  return String(str || '')
+    .toLowerCase()
+    .replace(/\([^)]*(remaster|radio edit|deluxe|bonus|version|mix|mono|stereo)[^)]*\)/gi, '')
+    .replace(/\[[^\]]*\]/g, '')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+function invalidateMusicIndex() {
+  musicIndexCache.ts = 0;
+}
+
+function getMusicLibraryIndex() {
+  if (Date.now() - musicIndexCache.ts < 60000 && musicIndexCache.byArtistTitle.size > 0) {
+    return musicIndexCache.byArtistTitle;
+  }
+  const map = new Map();
+  if (!MUSIC_DIR || !fs.existsSync(MUSIC_DIR)) return map;
+  const AUDIO_RE = /\.(flac|mp3|m4a|aac|ogg|opus|wav)$/i;
+  const walk = (dir) => {
+    let entries = [];
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const ent of entries) {
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) walk(full);
+      else if (ent.isFile() && AUDIO_RE.test(ent.name)) {
+        const tags = readAudioTags(full);
+        const baseNoExt = path.basename(full, path.extname(full)).replace(/^\d+[\s._-]+/, '').replace(/_\d{14,}$/, '');
+        const artist = normDedupKey(tags.artist || tags.albumArtist || path.basename(path.dirname(path.dirname(full))));
+        const title = normDedupKey(tags.title || baseNoExt);
+        if (!title) continue;
+        const key = `${artist}||${title}`;
+        const ext = path.extname(full).slice(1).toUpperCase();
+        const size = (() => { try { return fs.statSync(full).size; } catch { return 0; } })();
+        if (!map.has(key)) {
+          map.set(key, { path: full, rel: path.relative(MUSIC_DIR, full), ext, size });
+        }
+      }
+    }
+  };
+  walk(MUSIC_DIR);
+  musicIndexCache = { ts: Date.now(), byArtistTitle: map };
+  return map;
+}
+
+function findExistingLibraryTrack(artist, title) {
+  const tKey = normDedupKey(title);
+  if (!tKey) return null;
+  const aKey = normDedupKey(artist);
+  const idx = getMusicLibraryIndex();
+  if (aKey && idx.has(`${aKey}||${tKey}`)) {
+    return idx.get(`${aKey}||${tKey}`);
+  }
+  // Partial artist match (e.g. "Steely Dan" vs "Steely Dan feat...")
+  if (aKey) {
+    for (const [k, val] of idx.entries()) {
+      const [ka, kt] = k.split('||');
+      if (kt === tKey && ka && (ka.includes(aKey) || aKey.includes(ka))) {
+        return val;
+      }
+    }
+  }
+  return null;
+}
+
+function locateSlskdMusicFile(slskdFilename) {
+  if (!MUSIC_DIR || !fs.existsSync(MUSIC_DIR)) return null;
+  const parts = String(slskdFilename || '').split(/[\\/]/).filter(Boolean);
+  if (!parts.length) return null;
+  const base = parts[parts.length - 1];
+  const parent = parts.length >= 2 ? parts[parts.length - 2] : '';
+
+  const candidates = [];
+  if (parent) candidates.push(path.join(MUSIC_DIR, parent, base));
+  candidates.push(path.join(MUSIC_DIR, base));
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  return null;
+}
+
+function organizeSlskdMusicFile(slskdFilename, hint = {}) {
+  const key = String(slskdFilename || '');
+  if (!key || organizedSlskdPaths.has(key)) return null;
+  if (!/\.(flac|mp3|m4a|aac|ogg|opus|wav)$/i.test(key)) return null;
+
+  const srcPath = locateSlskdMusicFile(key);
+  if (!srcPath) return null;
+
+  const savedHint = slskdDownloadHints.get(key) || {};
+  const tags = readAudioTags(srcPath);
+  const artist = sanitizeFsSegment(tags.albumArtist || tags.artist || hint.artist || savedHint.artist, 'Unknown Artist');
+  const album = sanitizeFsSegment(tags.album, 'Singles');
+  const rawBase = path.basename(srcPath);
+  const ext = path.extname(rawBase);
+  const cleanStem = path.basename(rawBase, ext).replace(/_\d{14,}$/, '');
+  const baseName = cleanStem + ext;
+  const targetDir = path.join(MUSIC_DIR, artist, album);
+  const destPath = path.join(targetDir, baseName);
+
+  organizedSlskdPaths.add(key);
+
+  if (path.resolve(srcPath) === path.resolve(destPath)) {
+    return destPath;
+  }
+
+  try {
+    fs.mkdirSync(targetDir, { recursive: true });
+    if (fs.existsSync(destPath)) {
+      // Keep higher-quality copy (FLAC > MP3 or larger file), remove redundant duplicate
+      const srcStat = fs.statSync(srcPath);
+      const dstStat = fs.statSync(destPath);
+      const srcIsFlac = ext.toLowerCase() === '.flac';
+      const dstIsFlac = path.extname(destPath).toLowerCase() === '.flac';
+      if ((srcIsFlac && !dstIsFlac) || (srcIsFlac === dstIsFlac && srcStat.size > dstStat.size)) {
+        fs.unlinkSync(destPath);
+        fs.renameSync(srcPath, destPath);
+      } else {
+        fs.unlinkSync(srcPath);
+      }
+      invalidateMusicIndex();
+      return destPath;
+    }
+    fs.renameSync(srcPath, destPath);
+    invalidateMusicIndex();
+    const oldDir = path.dirname(srcPath);
+    if (path.resolve(oldDir) !== path.resolve(MUSIC_DIR)) {
+      try {
+        if (fs.readdirSync(oldDir).length === 0) {
+          fs.rmdirSync(oldDir);
+        }
+      } catch {
+        // ignore non-empty or permission error
+      }
+    }
+    console.log(`[Naviffy] Organized Soulseek track -> ${artist}/${album}/${baseName}`);
+    return destPath;
+  } catch (err) {
+    console.warn('[Naviffy] Failed to organize Soulseek track:', err.message);
+    return null;
+  }
+}
+
+function loadStationsStore(username) {
+  const userFile = userDataPath(username, 'stations.json');
+  try {
+    if (fs.existsSync(userFile)) {
+      const parsed = JSON.parse(fs.readFileSync(userFile, 'utf8'));
+      return {
+        initialized: true,
+        stations: Array.isArray(parsed.stations) ? parsed.stations : []
+      };
+    }
+  } catch {
+    // ignore corrupt file
+  }
+  return { initialized: false, stations: [] };
+}
+
+function saveStationsStore(username, stations) {
+  const userFile = userDataPath(username, 'stations.json');
+  const tmp = `${userFile}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify({ stations }, null, 2), 'utf8');
+  fs.renameSync(tmp, userFile);
 }
 
 function fetchText(targetUrl, redirectsLeft = 8, timeoutMs = 10000, maxItems = 80) {
@@ -1759,7 +3172,8 @@ const server = http.createServer(async (req, res) => {
       defaultSlskdUrl: DEFAULT_SLSKD_URL || '',
       defaultAbsUrl: DEFAULT_ABS_URL || '',
       hasDefaultAbsToken: Boolean(DEFAULT_ABS_TOKEN),
-      hasDefaultAuddToken: Boolean(DEFAULT_AUDD_TOKEN)
+      hasDefaultAuddToken: Boolean(DEFAULT_AUDD_TOKEN),
+        hasGemini: Boolean(GEMINI_API_KEY)
     });
   }
 
@@ -1939,6 +3353,182 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
+  // Auto-search Soulseek, pick best match, and immediately enqueue download
+  if (pathname === '/api/slskd-auto-download' && req.method === 'POST') {
+    try {
+      const body = await readJsonBody(req);
+      const result = await autoDownloadSlskdTrack({
+        baseUrl: String(body.slskdUrl || '').trim(),
+        artist: String(body.artist || '').trim(),
+        title: String(body.title || '').trim(),
+        query: String(body.query || '').trim()
+      });
+      return sendJson(res, 200, result);
+    } catch (err) {
+      return sendJson(res, 502, { queued: false, error: err.message });
+    }
+  }
+
+  // Check live slskd transfer status for a queued download
+  if (pathname === '/api/slskd-download-status' && req.method === 'GET') {
+    try {
+      const slskdUrl = urlObj.searchParams.get('slskdUrl') || '';
+      const username = urlObj.searchParams.get('username') || '';
+      const filename = urlObj.searchParams.get('filename') || '';
+      if (!filename) return sendJson(res, 400, { error: 'filename is required' });
+      const data = await getSlskdDownloadStatus(slskdUrl, username, filename);
+      return sendJson(res, 200, data);
+    } catch (err) {
+      return sendJson(res, 502, { found: false, error: err.message });
+    }
+  }
+
+  // Cross-device per-user Recently Heard on Radio history
+  if (pathname === '/api/radio-history' && req.method === 'GET') {
+    const username = getReqUser(req, urlObj);
+    return sendJson(res, 200, { history: loadRadioHistoryStore(username) });
+  }
+  if (pathname === '/api/radio-history' && req.method === 'POST') {
+    try {
+      const username = getReqUser(req, urlObj);
+      const body = await readJsonBody(req);
+      const existing = loadRadioHistoryStore(username);
+      const incoming = Array.isArray(body.history) ? body.history : body.entry ? [body.entry] : [];
+      const merged = mergeRadioHistoryEntries(existing, incoming);
+      saveRadioHistoryStore(username, merged);
+      return sendJson(res, 200, { history: merged });
+    } catch (err) {
+      return sendJson(res, 400, { error: err.message });
+    }
+  }
+  if (pathname === '/api/radio-history' && req.method === 'DELETE') {
+    const username = getReqUser(req, urlObj);
+    saveRadioHistoryStore(username, []);
+    return sendJson(res, 200, { history: [] });
+  }
+
+  // Live Soulseek Downloads Drawer endpoints
+  if (pathname === '/api/slskd-downloads' && req.method === 'GET') {
+    try {
+      const slskdUrl = urlObj.searchParams.get('slskdUrl') || '';
+      const data = await listSlskdTransfers(slskdUrl);
+      return sendJson(res, 200, data);
+    } catch (err) {
+      return sendJson(res, 502, { transfers: [], activeCount: 0, error: err.message });
+    }
+  }
+
+  if (pathname === '/api/slskd-cancel' && req.method === 'POST') {
+    try {
+      const body = await readJsonBody(req);
+      const resData = await cancelSlskdTransfer(body.slskdUrl, body.username, body.id);
+      return sendJson(res, 200, resData);
+    } catch (err) {
+      return sendJson(res, 502, { ok: false, error: err.message });
+    }
+  }
+
+  if (pathname === '/api/slskd-retry' && req.method === 'POST') {
+    try {
+      const body = await readJsonBody(req);
+      if (body.username && body.id) {
+        try {
+          await cancelSlskdTransfer(body.slskdUrl, body.username, body.id);
+        } catch {
+          // ignore if already removed
+        }
+      }
+      const rawName = String(body.shortName || body.filename || '').split(/[\\/]/).pop() || '';
+      const stem = rawName.replace(/\.[^.]+$/, '').replace(/^\d+[\s._-]+/, '').trim();
+      const result = await autoDownloadSlskdTrack({
+        baseUrl: String(body.slskdUrl || '').trim(),
+        artist: String(body.artist || '').trim(),
+        title: String(body.title || stem).trim(),
+        query: String(body.query || stem).trim(),
+        excludeUsernames: body.username ? [body.username] : []
+      });
+      return sendJson(res, 200, result);
+    } catch (err) {
+      return sendJson(res, 502, { queued: false, error: err.message });
+    }
+  }
+
+  if (pathname === '/api/slskd-clear-completed' && req.method === 'POST') {
+    try {
+      const body = await readJsonBody(req);
+      const resData = await clearCompletedSlskdTransfers(body.slskdUrl);
+      return sendJson(res, 200, resData);
+    } catch (err) {
+      return sendJson(res, 502, { ok: false, error: err.message });
+    }
+  }
+
+  // 1-Click Full Album auto-search & batch download via Soulseek
+  if (pathname === '/api/slskd-auto-album' && req.method === 'POST') {
+    try {
+      const body = await readJsonBody(req);
+      const result = await autoDownloadSlskdAlbum({
+        baseUrl: String(body.slskdUrl || '').trim(),
+        artist: String(body.artist || '').trim(),
+        title: String(body.title || '').trim(),
+        album: String(body.album || '').trim(),
+        dryRun: Boolean(body.dryRun)
+      });
+      return sendJson(res, 200, result);
+    } catch (err) {
+      return sendJson(res, 502, { queued: false, error: err.message });
+    }
+  }
+
+  // Multi-city local & touring live shows
+  if (pathname === '/api/local-shows' && req.method === 'GET') {
+    try {
+      const city = urlObj.searchParams.get('city') || 'Boston, MA';
+      const force = urlObj.searchParams.get('refresh') === '1';
+      const data = await getLocalShowsForCity(city, force);
+      return sendJson(res, 200, data);
+    } catch (err) {
+      return sendJson(res, 502, { events: [], error: err.message });
+    }
+  }
+
+  // Greater Boston local & touring live shows (BostonShows.org + SeatGeek)
+  if (pathname === '/api/boston-shows' && req.method === 'GET') {
+    try {
+      const force = urlObj.searchParams.get('refresh') === '1';
+      const data = await getBostonAreaShows(force);
+      return sendJson(res, 200, data);
+    } catch (err) {
+      return sendJson(res, 502, { events: [], error: err.message });
+    }
+  }
+
+  // Live artist tour dates & cities via SeatGeek
+  if (pathname === '/api/tour-dates' && req.method === 'GET') {
+    try {
+      const artist = urlObj.searchParams.get('artist') || '';
+      const data = await fetchArtistTourDates(artist);
+      return sendJson(res, 200, data);
+    } catch (err) {
+      return sendJson(res, 502, { configured: Boolean(SEATGEEK_CLIENT_ID), events: [], error: err.message });
+    }
+  }
+
+  // AI Mood / Vibe Playlist Generator (Gemini)
+  if (pathname === '/api/ai-playlist' && req.method === 'POST') {
+    try {
+      const body = await readJsonBody(req);
+      const data = await generateAiPlaylist({
+        prompt: body.prompt,
+        count: body.count,
+        libraryArtists: body.libraryArtists
+      });
+      return sendJson(res, 200, data);
+    } catch (err) {
+      return sendJson(res, 502, { error: err.message });
+    }
+  }
+
   // Fetch synced/plain lyrics via lrclib.net
   if (pathname === '/api/lyrics' && req.method === 'GET') {
     const artist = urlObj.searchParams.get('artist') || '';
@@ -1973,15 +3563,96 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
+  // --- Per-User Radio Stations API ---
+  if (pathname === '/api/stations' && req.method === 'GET') {
+    const u = getReqUser(req, urlObj);
+    return sendJson(res, 200, loadStationsStore(u));
+  }
+
+  if (pathname === '/api/stations/seed' && req.method === 'POST') {
+    try {
+      const u = getReqUser(req, urlObj);
+      const cur = loadStationsStore(u);
+      if (cur.initialized) {
+        return sendJson(res, 200, cur);
+      }
+      const body = await readJsonBody(req);
+      const incoming = Array.isArray(body.stations) ? body.stations : [];
+      const cleaned = incoming
+        .filter((s) => s && s.streamUrl)
+        .map((s) => ({
+          id: String(s.id || crypto.randomUUID()),
+          name: String(s.name || 'Untitled Station').trim(),
+          streamUrl: String(s.streamUrl || '').trim(),
+          homePageUrl: String(s.homePageUrl || s.homepageUrl || '').trim()
+        }));
+      saveStationsStore(u, cleaned);
+      return sendJson(res, 200, { initialized: true, stations: cleaned });
+    } catch (err) {
+      return sendJson(res, 400, { error: err.message });
+    }
+  }
+
+  if (pathname === '/api/stations' && req.method === 'POST') {
+    try {
+      const u = getReqUser(req, urlObj);
+      const body = await readJsonBody(req);
+      const name = String(body.name || '').trim();
+      const streamUrl = String(body.streamUrl || '').trim();
+      const homePageUrl = String(body.homePageUrl || body.homepageUrl || '').trim();
+      if (!name || !streamUrl) return sendJson(res, 400, { error: 'name and streamUrl are required' });
+      const cur = loadStationsStore(u);
+      const station = { id: crypto.randomUUID(), name, streamUrl, homePageUrl };
+      cur.stations.push(station);
+      saveStationsStore(u, cur.stations);
+      return sendJson(res, 200, { station, stations: cur.stations });
+    } catch (err) {
+      return sendJson(res, 400, { error: err.message });
+    }
+  }
+
+  if (pathname === '/api/stations/update' && req.method === 'POST') {
+    try {
+      const u = getReqUser(req, urlObj);
+      const body = await readJsonBody(req);
+      const id = String(body.id || '').trim();
+      const name = String(body.name || '').trim();
+      const streamUrl = String(body.streamUrl || '').trim();
+      const homePageUrl = String(body.homePageUrl || body.homepageUrl || '').trim();
+      if (!id || !name || !streamUrl) return sendJson(res, 400, { error: 'id, name, and streamUrl are required' });
+      const cur = loadStationsStore(u);
+      const idx = cur.stations.findIndex((s) => String(s.id) === id);
+      if (idx === -1) return sendJson(res, 404, { error: 'Station not found' });
+      cur.stations[idx] = { id, name, streamUrl, homePageUrl };
+      saveStationsStore(u, cur.stations);
+      return sendJson(res, 200, { station: cur.stations[idx], stations: cur.stations });
+    } catch (err) {
+      return sendJson(res, 400, { error: err.message });
+    }
+  }
+
+  if (pathname === '/api/stations' && req.method === 'DELETE') {
+    const u = getReqUser(req, urlObj);
+    const id = urlObj.searchParams.get('id') || '';
+    const cur = loadStationsStore(u);
+    cur.stations = cur.stations.filter((s) => String(s.id) !== String(id));
+    saveStationsStore(u, cur.stations);
+    return sendJson(res, 200, { stations: cur.stations });
+  }
+
   if (pathname === '/api/podcasts/state' && req.method === 'GET') {
-    return sendJson(res, 200, loadPodcastStore());
+    const u = getReqUser(req, urlObj);
+    const isAdmin = req.headers['x-naviffy-admin'] === 'true';
+    return sendJson(res, 200, loadPodcastStore(u, isAdmin));
   }
 
   if (pathname === '/api/podcasts/subscriptions' && req.method === 'POST') {
     try {
+      const u = getReqUser(req, urlObj);
+      const isAdmin = req.headers['x-naviffy-admin'] === 'true';
       const body = await readJsonBody(req);
       const items = Array.isArray(body.items) ? body.items : [body];
-      const store = loadPodcastStore();
+      const store = loadPodcastStore(u, isAdmin);
       let added = 0;
       for (const item of items) {
         const feedUrl = String(item?.feedUrl || '').trim();
@@ -2001,7 +3672,7 @@ const server = http.createServer(async (req, res) => {
         });
         added += 1;
       }
-      savePodcastStore(store);
+      savePodcastStore(u, store);
       return sendJson(res, 200, { added, subscriptions: store.subscriptions });
     } catch (err) {
       return sendJson(res, 400, { error: err.message });
@@ -2009,19 +3680,23 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (pathname === '/api/podcasts/subscriptions' && req.method === 'DELETE') {
+    const u = getReqUser(req, urlObj);
+    const isAdmin = req.headers['x-naviffy-admin'] === 'true';
     const id = urlObj.searchParams.get('id') || '';
-    const store = loadPodcastStore();
+    const store = loadPodcastStore(u, isAdmin);
     store.subscriptions = store.subscriptions.filter((s) => String(s.id) !== String(id));
-    savePodcastStore(store);
+    savePodcastStore(u, store);
     return sendJson(res, 200, { subscriptions: store.subscriptions });
   }
 
   if (pathname === '/api/podcasts/progress' && req.method === 'POST') {
     try {
+      const u = getReqUser(req, urlObj);
+      const isAdmin = req.headers['x-naviffy-admin'] === 'true';
       const body = await readJsonBody(req);
       const guid = String(body.guid || '').trim();
       if (!guid) return sendJson(res, 400, { error: 'guid is required' });
-      const store = loadPodcastStore();
+      const store = loadPodcastStore(u, isAdmin);
       store.progress[guid] = {
         guid,
         showId: String(body.showId || ''),
@@ -2035,7 +3710,7 @@ const server = http.createServer(async (req, res) => {
         completed: Boolean(body.completed),
         updatedAt: Date.now()
       };
-      savePodcastStore(store);
+      savePodcastStore(u, store);
       return sendJson(res, 200, { ok: true });
     } catch (err) {
       return sendJson(res, 400, { error: err.message });
@@ -2187,6 +3862,9 @@ const server = http.createServer(async (req, res) => {
   // Static PWA assets
   serveStatic(pathname, res);
 });
+
+server.requestTimeout = 0;
+server.timeout = 0;
 
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`Naviffy listening on http://0.0.0.0:${PORT}`);

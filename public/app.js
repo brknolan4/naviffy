@@ -194,29 +194,63 @@
     }
   }
 
+  async function syncRadioHistoryFromServer() {
+    try {
+      const local = state.radioHistory.slice();
+      const res = local.length
+        ? await fetch('/api/radio-history', {
+            method: 'POST',
+            headers: userApiHeaders({ 'Content-Type': 'application/json' }),
+            body: JSON.stringify({ history: local })
+          })
+        : await fetch('/api/radio-history', { headers: userApiHeaders() });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (Array.isArray(data.history)) {
+        state.radioHistory = data.history.slice(0, 50);
+        localStorage.setItem(RADIO_HISTORY_KEY, JSON.stringify(state.radioHistory));
+        if (state.view === 'radio') renderRadioHistoryList(); if (state.aiPlaylist && !$('ai-playlist-modal')?.classList.contains('hidden')) renderAiPlaylistResults(); updateNowPlayingAlbumBtns(state.currentItem?.type === 'radio', state.radioNowPlaying);
+      }
+    } catch {
+      // keep local history if offline
+    }
+  }
+
   function recordRadioTrack(meta, stationName) {
     if (!meta || !meta.title) return;
     const key = `${meta.artist || ''}::${meta.title}`.toLowerCase();
     const list = state.radioHistory.slice();
     if (list.length && `${list[0].artist || ''}::${list[0].title}`.toLowerCase() === key) {
+      checkLiveRadioLibraryMatch(meta);
       return;
     }
-    list.unshift({
+    const entry = {
       title: meta.title,
       artist: meta.artist || '',
       raw: meta.artist ? `${meta.artist} - ${meta.title}` : meta.title,
       station: stationName || 'Live Radio',
       ts: Date.now()
-    });
-    state.radioHistory = list.slice(0, 25);
+    };
+    list.unshift(entry);
+    state.radioHistory = list.slice(0, 50);
     localStorage.setItem(RADIO_HISTORY_KEY, JSON.stringify(state.radioHistory));
-    if (state.view === 'radio') renderRadioHistoryList();
+    if (state.view === 'radio') renderRadioHistoryList(); if (state.aiPlaylist && !$('ai-playlist-modal')?.classList.contains('hidden')) renderAiPlaylistResults(); updateNowPlayingAlbumBtns(state.currentItem?.type === 'radio', state.radioNowPlaying);
+    checkLiveRadioLibraryMatch(meta);
+    fetch('/api/radio-history', {
+      method: 'POST',
+      headers: userApiHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ entry })
+    }).catch(() => {});
   }
 
   function clearRadioHistory() {
     state.radioHistory = [];
     localStorage.removeItem(RADIO_HISTORY_KEY);
-    if (state.view === 'radio') renderRadioHistoryList();
+    if (state.view === 'radio') renderRadioHistoryList(); if (state.aiPlaylist && !$('ai-playlist-modal')?.classList.contains('hidden')) renderAiPlaylistResults(); updateNowPlayingAlbumBtns(state.currentItem?.type === 'radio', state.radioNowPlaying);
+    fetch('/api/radio-history', {
+      method: 'DELETE',
+      headers: userApiHeaders()
+    }).catch(() => {});
     showToast('Radio track history cleared');
   }
 
@@ -271,6 +305,12 @@
     pinnedRadioIds: loadPinnedRadios(),
     recentRadioIds: loadRecentRadios(),
     radioHistory: loadRadioHistory(),
+    radioDownloadJobs: {},
+    radioAlbumJobs: {},
+    radioLibraryMatches: {},
+    slskDrawerTimer: null,
+    slskBadgeTimer: null,
+    aiPlaylist: null,
     stationPrefs: loadStationPrefs(),
     reconnectTimer: null,
     eq: loadEqState(),
@@ -413,6 +453,7 @@
         return;
       } catch {
         state.auth = null;
+    state.isAdmin = undefined;
         localStorage.removeItem(STORAGE_KEY);
       }
     }
@@ -432,6 +473,7 @@
     await Promise.allSettled([loadPlaylistsSidebar(), loadRadios(), loadPodcastState()]);
     navigate('home', null, false);
     startLibrarySync();
+    startSlskdBadgePoller();
   }
 
   $('login-form').addEventListener('submit', async (e) => {
@@ -456,7 +498,7 @@
     try {
       const tokenRes = await fetch('/api/auth-token', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: userApiHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ password })
       });
       if (!tokenRes.ok) throw new Error('Could not generate auth token');
@@ -470,6 +512,7 @@
       await enterApp();
     } catch (err) {
       state.auth = null;
+    state.isAdmin = undefined;
       errEl.textContent = `Connection failed: ${err.message}`;
       errEl.classList.remove('hidden');
     } finally {
@@ -483,6 +526,7 @@
     stopPlayback();
     localStorage.removeItem(STORAGE_KEY);
     state.auth = null;
+    state.isAdmin = undefined;
     state.history = [];
     showLogin();
   }
@@ -558,11 +602,82 @@
   $('logout-btn').addEventListener('click', signOut);
   $('mobile-logout-btn').addEventListener('click', signOut);
 
+  // --- Per-User Naviffy API Helpers ---
+  function userApiHeaders(extra = {}) {
+    const h = { ...extra };
+    if (state.auth?.username) h['X-Naviffy-User'] = state.auth.username;
+    if (state.isAdmin === true) h['X-Naviffy-Admin'] = 'true';
+    return h;
+  }
+
+  async function detectAdminRole() {
+    if (state.isAdmin !== undefined) return state.isAdmin;
+    try {
+      const res = await api('getUser', { username: state.auth?.username });
+      state.isAdmin = Boolean(res?.user?.adminRole);
+    } catch {
+      state.isAdmin = false;
+    }
+    return state.isAdmin;
+  }
+
+  async function createUserStation({ name, streamUrl, homepageUrl = '' }) {
+    const r = await fetch('/api/stations', {
+      method: 'POST',
+      headers: userApiHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ name, streamUrl, homepageUrl })
+    });
+    const data = await r.json();
+    if (!r.ok) throw new Error(data.error || 'Failed to save station');
+    return data;
+  }
+
+  async function updateUserStation({ id, name, streamUrl, homepageUrl = '' }) {
+    const r = await fetch('/api/stations/update', {
+      method: 'POST',
+      headers: userApiHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ id, name, streamUrl, homepageUrl })
+    });
+    const data = await r.json();
+    if (!r.ok) throw new Error(data.error || 'Failed to update station');
+    return data;
+  }
+
+  async function deleteUserStation(id) {
+    const r = await fetch(`/api/stations?id=${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      headers: userApiHeaders()
+    });
+    const data = await r.json();
+    if (!r.ok) throw new Error(data.error || 'Failed to delete station');
+    return data;
+  }
+
   // --- Data Loaders ---
   async function loadRadios() {
     try {
-      const res = await api('getInternetRadioStations');
-      state.radios = res.internetRadioStations?.internetRadioStation || [];
+      const isAdmin = await detectAdminRole();
+      const res = await fetch('/api/stations', { headers: userApiHeaders() }).then((r) => r.json());
+      if (res && res.initialized) {
+        state.radios = res.stations || [];
+        return;
+      }
+      // First-time init for this user: admins inherit existing Navidrome stations; new users start fresh
+      let seedStations = [];
+      if (isAdmin) {
+        try {
+          const nd = await api('getInternetRadioStations');
+          seedStations = nd.internetRadioStations?.internetRadioStation || [];
+        } catch {
+          seedStations = [];
+        }
+      }
+      const seeded = await fetch('/api/stations/seed', {
+        method: 'POST',
+        headers: userApiHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ stations: seedStations })
+      }).then((r) => r.json());
+      state.radios = seeded.stations || [];
     } catch {
       state.radios = [];
     }
@@ -724,7 +839,7 @@
       try {
         const res = await fetch('/api/slskd-search', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: userApiHeaders({ 'Content-Type': 'application/json' }),
           body: JSON.stringify({ query, slskdUrl: base })
         });
         const data = await res.json();
@@ -816,7 +931,7 @@
         try {
           const r = await fetch('/api/slskd-download', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: userApiHeaders({ 'Content-Type': 'application/json' }),
             body: JSON.stringify({
               slskdUrl: base,
               username: item.username,
@@ -850,6 +965,400 @@
       $('slsk-modal').classList.add('hidden');
     }
   });
+
+  // --- Live Soulseek Downloads Drawer ---
+  function formatBytesShort(bytes) {
+    const b = Number(bytes || 0);
+    if (b >= 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(1)} MB`;
+    if (b >= 1024) return `${Math.round(b / 1024)} KB`;
+    return `${b} B`;
+  }
+
+  function formatSpeedShort(bps) {
+    const s = Number(bps || 0);
+    if (s >= 1024 * 1024) return `${(s / (1024 * 1024)).toFixed(1)} MB/s`;
+    if (s >= 1024) return `${Math.round(s / 1024)} KB/s`;
+    return '';
+  }
+
+  async function refreshSlskdBadge() {
+    const badge = $('topbar-dl-badge');
+    if (!badge) return;
+    try {
+      const base = getEffectiveSlskdUrl();
+      const r = await fetch(`/api/slskd-downloads?slskdUrl=${encodeURIComponent(base)}`, { headers: userApiHeaders() });
+      if (!r.ok) return;
+      const data = await r.json();
+      const n = Number(data.activeCount || 0);
+      badge.textContent = String(n);
+      badge.classList.toggle('hidden', n <= 0);
+      $('topbar-downloads-btn')?.classList.toggle('has-active', n > 0);
+    } catch {
+      // ignore transient errors
+    }
+  }
+
+  function startSlskdBadgePoller() {
+    if (state.slskBadgeTimer) clearInterval(state.slskBadgeTimer);
+    refreshSlskdBadge();
+    state.slskBadgeTimer = setInterval(refreshSlskdBadge, 15000);
+  }
+
+  async function refreshSlskdDrawer() {
+    const listEl = $('slsk-drawer-list');
+    const subEl = $('slsk-drawer-sub');
+    if (!listEl) return;
+    const base = getEffectiveSlskdUrl();
+    try {
+      const r = await fetch(`/api/slskd-downloads?slskdUrl=${encodeURIComponent(base)}`, { headers: userApiHeaders() });
+      const data = await r.json();
+      if (!r.ok) throw new Error(data.error || 'Could not load transfers');
+      const transfers = data.transfers || [];
+      const active = Number(data.activeCount || 0);
+      const badge = $('topbar-dl-badge');
+      if (badge) {
+        badge.textContent = String(active);
+        badge.classList.toggle('hidden', active <= 0);
+      }
+      if (subEl) {
+        subEl.textContent = active > 0
+          ? `${active} active · ${transfers.length} total in slskd`
+          : `${transfers.length} recent transfer${transfers.length === 1 ? '' : 's'} in slskd`;
+      }
+      if (!transfers.length) {
+        listEl.innerHTML = '<div class="radio-dir-empty">No Soulseek downloads yet. Click any song in Recently Heard on Radio or AI Mix to download!</div>';
+        return;
+      }
+      listEl.innerHTML = '';
+      transfers.forEach((t) => {
+        const row = document.createElement('div');
+        row.className = 'slsk-dl-item' + (t.active ? ' is-active' : t.completed ? ' is-completed' : t.failed ? ' is-failed' : '');
+        const spd = t.active ? formatSpeedShort(t.averageSpeed) : '';
+        const statusText = t.completed
+          ? 'Completed ✓'
+          : t.failed
+            ? 'Failed'
+            : t.active
+              ? `Downloading ${t.percentComplete}%${spd ? ` · ${spd}` : ''}`
+              : t.state || 'Queued';
+        row.innerHTML = `
+          <div class="slsk-dl-main">
+            <div class="slsk-dl-name" title="${escapeHtml(t.filename)}">${escapeHtml(t.shortName)}</div>
+            <div class="slsk-dl-meta">${escapeHtml([statusText, formatBytesShort(t.size), t.username].filter(Boolean).join(' • '))}</div>
+            ${(t.active || t.queued) ? `<div class="slsk-dl-bar"><div class="slsk-dl-fill" style="width:${Math.max(3, t.percentComplete)}%"></div></div>` : ''}
+          </div>
+          <div class="slsk-dl-actions">
+            ${(t.failed || t.queued) ? '<button type="button" class="slsk-dl-retry-btn" title="Cancel &amp; auto-retry from next best peer">Retry</button>' : ''}
+            ${!t.completed ? '<button type="button" class="slsk-dl-cancel-btn" title="Cancel &amp; remove transfer">Cancel</button>' : ''}
+          </div>
+        `;
+        const retryBtn = row.querySelector('.slsk-dl-retry-btn');
+        if (retryBtn) {
+          retryBtn.addEventListener('click', async () => {
+            retryBtn.disabled = true;
+            retryBtn.textContent = 'Searching…';
+            try {
+              const rr = await fetch('/api/slskd-retry', {
+                method: 'POST',
+                headers: userApiHeaders({ 'Content-Type': 'application/json' }),
+                body: JSON.stringify({ slskdUrl: base, username: t.username, id: t.id, filename: t.filename, shortName: t.shortName })
+              });
+              const rdata = await rr.json();
+              if (rdata.queued) {
+                showToast(`Retrying from ${rdata.file?.username || 'next peer'}!`);
+              } else {
+                showToast(rdata.reason || rdata.error || 'No alternate peer found');
+              }
+              refreshSlskdDrawer();
+            } catch (err) {
+              showToast(`Retry failed: ${err.message}`);
+              retryBtn.disabled = false;
+              retryBtn.textContent = 'Retry';
+            }
+          });
+        }
+        const cancelBtn = row.querySelector('.slsk-dl-cancel-btn');
+        if (cancelBtn) {
+          cancelBtn.addEventListener('click', async () => {
+            cancelBtn.disabled = true;
+            cancelBtn.textContent = '…';
+            try {
+              await fetch('/api/slskd-cancel', {
+                method: 'POST',
+                headers: userApiHeaders({ 'Content-Type': 'application/json' }),
+                body: JSON.stringify({ slskdUrl: base, username: t.username, id: t.id })
+              });
+              showToast(`Cancelled ${t.shortName}`);
+              refreshSlskdDrawer();
+            } catch (err) {
+              showToast(`Cancel error: ${err.message}`);
+              cancelBtn.disabled = false;
+              cancelBtn.textContent = 'Cancel';
+            }
+          });
+        }
+        listEl.appendChild(row);
+      });
+    } catch (err) {
+      listEl.innerHTML = `<div class="radio-dir-empty">Could not reach slskd: ${escapeHtml(err.message)}</div>`;
+    }
+  }
+
+  function openSlskdDrawer() {
+    $('slsk-drawer-modal')?.classList.remove('hidden');
+    refreshSlskdDrawer();
+    if (state.slskDrawerTimer) clearInterval(state.slskDrawerTimer);
+    state.slskDrawerTimer = setInterval(refreshSlskdDrawer, 2500);
+  }
+
+  function closeSlskdDrawer() {
+    $('slsk-drawer-modal')?.classList.add('hidden');
+    if (state.slskDrawerTimer) {
+      clearInterval(state.slskDrawerTimer);
+      state.slskDrawerTimer = null;
+    }
+  }
+
+  $('topbar-downloads-btn')?.addEventListener('click', openSlskdDrawer);
+  $('slsk-drawer-close')?.addEventListener('click', closeSlskdDrawer);
+  $('slsk-drawer-modal')?.addEventListener('click', (e) => {
+    if (e.target.id === 'slsk-drawer-modal') closeSlskdDrawer();
+  });
+  $('slsk-drawer-refresh-btn')?.addEventListener('click', refreshSlskdDrawer);
+  $('slsk-drawer-clear-btn')?.addEventListener('click', async () => {
+    try {
+      await fetch('/api/slskd-clear-completed', {
+        method: 'POST',
+        headers: userApiHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ slskdUrl: getEffectiveSlskdUrl() })
+      });
+      showToast('Cleared completed downloads');
+      refreshSlskdDrawer();
+    } catch (err) {
+      showToast(`Clear error: ${err.message}`);
+    }
+  });
+
+  // --- AI Mood / Vibe Playlist Generator ---
+  function openAiPlaylistModal() {
+    $('ai-playlist-modal')?.classList.remove('hidden');
+    setTimeout(() => $('ai-pl-input')?.focus(), 50);
+  }
+
+  function closeAiPlaylistModal() {
+    $('ai-playlist-modal')?.classList.add('hidden');
+  }
+
+  async function getLibraryArtistSample() {
+    try {
+      const sub = await api('getArtists');
+      const indexes = sub?.artists?.index || [];
+      const names = [];
+      for (const idx of indexes) {
+        for (const a of idx.artist || []) {
+          if (a?.name) names.push(a.name);
+        }
+      }
+      // Shuffle lightly so Gemini gets variety across the whole library
+      for (let i = names.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [names[i], names[j]] = [names[j], names[i]];
+      }
+      return names.slice(0, 45);
+    } catch {
+      return [];
+    }
+  }
+
+  function renderAiPlaylistResults() {
+    const out = $('ai-pl-results');
+    const pl = state.aiPlaylist;
+    if (!out || !pl) return;
+
+    const availableSongs = [];
+    const missingTracks = [];
+    pl.tracks.forEach((t) => {
+      const key = radioHistoryJobKey(t);
+      const lib = state.radioLibraryMatches[key];
+      if (lib && typeof lib === 'object') availableSongs.push(lib);
+      else missingTracks.push(t);
+    });
+
+    out.innerHTML = `
+      <div class="ai-pl-summary">
+        <div>
+          <div class="ai-pl-name">${escapeHtml(pl.name)}</div>
+          <div class="ai-pl-desc">${escapeHtml(pl.description)}</div>
+        </div>
+        <div class="ai-pl-bulk-actions">
+          <button type="button" id="ai-play-all-btn" class="btn-primary" ${availableSongs.length ? '' : 'disabled'}>▶ Play Available (${availableSongs.length})</button>
+          <button type="button" id="ai-save-pl-btn" class="btn-secondary" ${availableSongs.length ? '' : 'disabled'}>+ Save Playlist</button>
+          ${missingTracks.length ? `<button type="button" id="ai-dl-missing-btn" class="slsk-auto-btn">⬇ Download Missing (${missingTracks.length})</button>` : ''}
+        </div>
+      </div>
+      <div class="ai-pl-list"></div>
+    `;
+
+    out.querySelector('#ai-play-all-btn')?.addEventListener('click', () => {
+      if (!availableSongs.length) return;
+      playSongList(availableSongs, 0);
+      showToast(`Playing "${pl.name}" (${availableSongs.length} tracks)`);
+      closeAiPlaylistModal();
+    });
+
+    out.querySelector('#ai-save-pl-btn')?.addEventListener('click', async (e) => {
+      if (!availableSongs.length) return;
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      btn.textContent = 'Saving…';
+      try {
+        await api('createPlaylist', { name: pl.name, songId: availableSongs.map((s) => s.id) });
+        showToast(`Saved "${pl.name}" to Navidrome!`);
+        btn.textContent = 'Saved ✓';
+        loadPlaylistsSidebar();
+      } catch (err) {
+        showToast(`Save failed: ${err.message}`);
+        btn.disabled = false;
+        btn.textContent = '+ Save Playlist';
+      }
+    });
+
+    out.querySelector('#ai-dl-missing-btn')?.addEventListener('click', async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      btn.textContent = `Queuing ${missingTracks.length}…`;
+      for (const t of missingTracks) {
+        await autoDownloadRadioTrack({ artist: t.artist, title: t.title, station: pl.name });
+        renderAiPlaylistResults();
+      }
+      refreshSlskdBadge();
+      btn.textContent = 'Queued ✓';
+    });
+
+    const list = out.querySelector('.ai-pl-list');
+    pl.tracks.forEach((t) => {
+      const key = radioHistoryJobKey(t);
+      const libVal = state.radioLibraryMatches[key];
+      const libSong = libVal && typeof libVal === 'object' ? libVal : null;
+      const job = state.radioDownloadJobs[key];
+
+      let btnLabel = '⬇ Download';
+      let btnClass = 'slsk-auto-btn';
+      let btnDisabled = false;
+      if (libSong) {
+        btnLabel = '▶ Play';
+        btnClass += ' is-library';
+      } else if (job?.status === 'searching') {
+        btnLabel = 'Searching…';
+        btnClass += ' is-busy';
+        btnDisabled = true;
+      } else if (job?.status === 'downloading') {
+        btnLabel = `Downloading${job.percent > 0 ? ` ${job.percent}%` : ''}`;
+        btnClass += ' is-downloading';
+        btnDisabled = true;
+      } else if (job?.status === 'scanning') {
+        btnLabel = 'Syncing…';
+        btnClass += ' is-busy';
+        btnDisabled = true;
+      } else if (job?.status === 'completed') {
+        btnLabel = 'Downloaded ✓';
+        btnClass += ' is-done';
+        btnDisabled = true;
+      } else if (job?.status === 'not_found' || job?.status === 'error') {
+        btnLabel = 'Browse';
+        btnClass += ' is-warn';
+      }
+
+      const row = document.createElement('div');
+      row.className = 'ai-pl-row';
+      const albJob = state.radioAlbumJobs[key];
+      const albLabel = albJob?.status === 'searching' ? 'Finding…' : albJob?.status === 'queued' ? `Album (${albJob.trackCount}) ✓` : '💿 Album';
+      const albDisabled = albJob?.status === 'searching' || albJob?.status === 'queued';
+      row.innerHTML = `
+        <div class="history-meta">
+          <div class="history-title">${escapeHtml(t.title)}${libSong ? ' <span class="lib-owned-badge">In Library</span>' : ''}</div>
+          <div class="history-sub">${escapeHtml(t.artist)}${t.reason ? ` • ${escapeHtml(t.reason)}` : ''}</div>
+        </div>
+        <div class="history-actions">
+          <button type="button" class="${btnClass} ai-track-btn" ${btnDisabled ? 'disabled' : ''}>${escapeHtml(btnLabel)}</button>
+          <button type="button" class="slsk-album-btn ${albJob?.status === 'searching' ? 'is-busy' : albJob?.status === 'queued' ? 'is-done' : ''}" ${albDisabled ? 'disabled' : ''} title="Download full album via Soulseek">${escapeHtml(albLabel)}</button>
+          <button type="button" class="tour-pill-btn ai-tour-btn" title="See upcoming tour dates &amp; cities">🎫 Tour</button>
+        </div>
+      `;
+      row.querySelector('.slsk-album-btn').addEventListener('click', (e) => {
+        e.stopPropagation();
+        autoDownloadFullAlbum({ artist: t.artist, title: t.title });
+      });
+      row.querySelector('.ai-tour-btn')?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        openArtistTourDates(t.artist);
+      });
+      row.querySelector('.ai-track-btn').addEventListener('click', async () => {
+        if (libSong) {
+          playSongList([libSong], 0);
+          showToast(`Playing "${libSong.title}"`);
+        } else {
+          await autoDownloadRadioTrack({ artist: t.artist, title: t.title, station: pl.name });
+          renderAiPlaylistResults();
+          refreshSlskdBadge();
+        }
+      });
+      list.appendChild(row);
+    });
+  }
+
+  async function runAiPlaylistGenerator(promptText) {
+    const prompt = String(promptText || '').trim();
+    if (!prompt) return;
+    const out = $('ai-pl-results');
+    const btn = $('ai-pl-submit');
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = 'Building…';
+    }
+    if (out) {
+      out.innerHTML = '<div class="radio-dir-empty">Asking Gemini to curate your mix and checking your Navidrome library…</div>';
+    }
+    try {
+      const libraryArtists = await getLibraryArtistSample();
+      const r = await fetch('/api/ai-playlist', {
+        method: 'POST',
+        headers: userApiHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ prompt, count: 15, libraryArtists })
+      });
+      const data = await r.json();
+      if (!r.ok || !data.tracks) throw new Error(data.error || 'Could not generate playlist');
+      state.aiPlaylist = data;
+      renderAiPlaylistResults();
+      await Promise.all(data.tracks.map((t) => findSongInNavidrome(t.artist, t.title)));
+      renderAiPlaylistResults();
+    } catch (err) {
+      if (out) out.innerHTML = `<div class="radio-dir-empty">AI Mix error: ${escapeHtml(err.message)}</div>`;
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = 'Generate';
+      }
+    }
+  }
+
+  $('topbar-ai-btn')?.addEventListener('click', openAiPlaylistModal);
+  $('ai-pl-close')?.addEventListener('click', closeAiPlaylistModal);
+  $('ai-playlist-modal')?.addEventListener('click', (e) => {
+    if (e.target.id === 'ai-playlist-modal') closeAiPlaylistModal();
+  });
+  $('ai-pl-form')?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    runAiPlaylistGenerator($('ai-pl-input')?.value);
+  });
+  document.querySelectorAll('.ai-chip').forEach((chip) => {
+    chip.addEventListener('click', () => {
+      const p = chip.getAttribute('data-prompt') || '';
+      if ($('ai-pl-input')) $('ai-pl-input').value = p;
+      runAiPlaylistGenerator(p);
+    });
+  });
+
 
   async function fetchRadioTrackArtwork(stationId, artist, title) {
     if (!title) return;
@@ -1158,6 +1667,10 @@
       $('player-golive-btn')?.classList.add('hidden');
       $('player-id-btn')?.classList.add('hidden');
       $('player-slsk-btn').classList.add('hidden');
+      $('player-album-btn')?.classList.add('hidden');
+      $('np-album-btn')?.classList.add('hidden');
+      $('player-tour-btn')?.classList.add('hidden');
+      $('np-tour-btn')?.classList.add('hidden');
       $('np-radio-bar')?.classList.add('hidden');
       $('player-speed-btn').classList.add('hidden');
       $('np-speed-btn').classList.add('hidden');
@@ -1192,6 +1705,8 @@
     $('player-slsk-btn').classList.toggle('hidden', !(isRadio && radioMeta?.title));
     $('np-radio-bar')?.classList.toggle('hidden', !isRadio);
     $('np-slsk-btn')?.classList.toggle('hidden', !(isRadio && radioMeta?.title));
+    updateNowPlayingAlbumBtns(isRadio, radioMeta);
+    updateNowPlayingTourBtns(isRadio, radioMeta);
     updateNowPlayingOfflineBtn();
     updateRadioTimeshiftUI();
     $('player-speed-btn').classList.toggle('hidden', !isPodcast);
@@ -1328,15 +1843,387 @@
   $('np-prev').addEventListener('click', playPrev);
   $('player-star-btn').addEventListener('click', (e) => { e.stopPropagation(); toggleStarCurrent(); });
   $('np-star-btn').addEventListener('click', toggleStarCurrent);
+  function handleLiveRadioTrackAction() {
+    const meta = state.radioNowPlaying;
+    if (!meta?.title) return;
+    const key = radioHistoryJobKey(meta);
+    const libSong = state.radioLibraryMatches[key];
+    if (libSong && typeof libSong === 'object') {
+      playSongList([libSong], 0);
+      showToast(`Playing "${libSong.title}" from your library`);
+      return;
+    }
+    openInSoulseek(meta.artist, meta.title);
+  }
   $('player-slsk-btn').addEventListener('click', (e) => {
     e.stopPropagation();
-    if (state.radioNowPlaying?.title) {
-      openInSoulseek(state.radioNowPlaying.artist, state.radioNowPlaying.title);
-    }
+    handleLiveRadioTrackAction();
   });
   $('np-slsk-btn')?.addEventListener('click', () => {
+    handleLiveRadioTrackAction();
+  });
+  function updateNowPlayingAlbumBtns(isRadio, radioMeta) {
+    const show = Boolean(isRadio && radioMeta?.title);
+    const key = show ? radioHistoryJobKey(radioMeta) : '';
+    const job = key ? state.radioAlbumJobs[key] : null;
+    const label = job?.status === 'searching' ? 'Finding…' : job?.status === 'queued' ? `Album (${job.trackCount}) ✓` : '💿 Album';
+    const disabled = job?.status === 'searching' || job?.status === 'queued';
+    [$('player-album-btn'), $('np-album-btn')].forEach((btn) => {
+      if (!btn) return;
+      btn.classList.toggle('hidden', !show);
+      btn.textContent = label;
+      btn.disabled = disabled;
+      btn.classList.toggle('is-busy', job?.status === 'searching');
+      btn.classList.toggle('is-done', job?.status === 'queued');
+    });
+  }
+
+  $('player-album-btn')?.addEventListener('click', (e) => {
+    e.stopPropagation();
     if (state.radioNowPlaying?.title) {
-      openInSoulseek(state.radioNowPlaying.artist, state.radioNowPlaying.title);
+      autoDownloadFullAlbum(state.radioNowPlaying);
+    }
+  });
+  $('np-album-btn')?.addEventListener('click', () => {
+    if (state.radioNowPlaying?.title) {
+      autoDownloadFullAlbum(state.radioNowPlaying);
+    }
+  });
+
+  // --- Live Artist Tour Dates & Cities Modal (SeatGeek) ---
+  function getCurrentPlayingArtist() {
+    if (state.currentItem?.type === 'radio') {
+      return String(state.radioNowPlaying?.artist || '').trim();
+    }
+    if (state.currentItem?.type === 'song') {
+      return String(state.currentItem.artist || '').trim();
+    }
+    return '';
+  }
+
+  function updateNowPlayingTourBtns(isRadio, radioMeta) {
+    const artist = isRadio ? String(radioMeta?.artist || '').trim() : (state.currentItem?.type === 'song' ? String(state.currentItem.artist || '').trim() : '');
+    const show = Boolean(artist && artist.toLowerCase() !== 'unknown artist');
+    [$('player-tour-btn'), $('np-tour-btn')].forEach((btn) => {
+      if (!btn) return;
+      btn.classList.toggle('hidden', !show);
+      if (show) btn.title = `See upcoming tour dates for ${artist}`;
+    });
+  }
+
+  function formatTourDateBadge(isoDate) {
+    if (!isoDate || isoDate.length < 10) return { mon: 'TBD', day: '--', yr: '' };
+    const [y, m, d] = isoDate.split('-').map(Number);
+    const months = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'];
+    return { mon: months[(m || 1) - 1] || 'TBD', day: String(d || '').padStart(2, '0'), yr: String(y || '') };
+  }
+
+  function renderTourModalContent(data, filterNearOnly = false) {
+    const body = $('tour-modal-body');
+    if (!body) return;
+    const artistName = data.matchedName || data.artist || 'Artist';
+    const allEvents = Array.isArray(data.events) ? data.events : [];
+    const shown = filterNearOnly ? allEvents.filter((e) => e.isNearBoston) : allEvents;
+
+    const qEnc = encodeURIComponent(artistName);
+    const extLinks = `
+      <div class="tour-ext-links">
+        ${data.performerUrl ? `<a href="${escapeHtml(data.performerUrl)}" target="_blank" rel="noopener">SeatGeek ↗</a>` : `<a href="https://seatgeek.com/search?search=${qEnc}" target="_blank" rel="noopener">SeatGeek ↗</a>`}
+        <a href="https://www.bandsintown.com/search?q=${qEnc}" target="_blank" rel="noopener">Bandsintown ↗</a>
+        <a href="https://www.songkick.com/search?query=${qEnc}&type=artists" target="_blank" rel="noopener">Songkick ↗</a>
+        <a href="https://www.ticketmaster.com/search?q=${qEnc}" target="_blank" rel="noopener">Ticketmaster ↗</a>
+      </div>
+    `;
+
+    const headerHtml = `
+      <div class="tour-artist-banner">
+        ${data.image ? `<img class="tour-artist-img" src="${escapeHtml(data.image)}" alt="" />` : ''}
+        <div style="min-width:0;flex:1">
+          <div class="tour-artist-name">${escapeHtml(artistName)}</div>
+          <div class="tour-artist-meta">${allEvents.length ? `${data.totalUpcoming || allEvents.length} upcoming show${(data.totalUpcoming || allEvents.length) === 1 ? '' : 's'}${data.nearBostonCount ? ` • 📍 ${data.nearBostonCount} in New England` : ''}` : 'No upcoming dates currently listed on SeatGeek'}</div>
+        </div>
+        ${data.nearBostonCount ? `
+          <div class="tour-filter-pills">
+            <button type="button" class="tour-filter-btn ${!filterNearOnly ? 'active' : ''}" data-near="0">All (${allEvents.length})</button>
+            <button type="button" class="tour-filter-btn ${filterNearOnly ? 'active' : ''}" data-near="1">📍 Near You (${data.nearBostonCount})</button>
+          </div>
+        ` : ''}
+      </div>
+    `;
+
+    if (!shown.length) {
+      body.innerHTML = headerHtml + `<div class="radio-dir-empty">No upcoming shows found${filterNearOnly ? ' in New England' : ''}. Check the links below for announcements:</div>` + extLinks;
+    } else {
+      const rowsHtml = shown.map((ev) => {
+        const dt = formatTourDateBadge(ev.date);
+        const price = ev.lowestPrice ? `<span class="tour-price-pill">From $${ev.lowestPrice}</span>` : '';
+        const near = ev.isNearBoston ? '<span class="tour-near-badge">📍 Near You</span>' : '';
+        return `
+          <div class="tour-event-row${ev.isNearBoston ? ' is-near' : ''}">
+            <div class="tour-date-box">
+              <div class="tour-date-mon">${dt.mon}</div>
+              <div class="tour-date-day">${dt.day}</div>
+              <div class="tour-date-yr">${dt.yr}</div>
+            </div>
+            <div class="tour-event-info">
+              <div class="tour-event-city">${escapeHtml(ev.displayLocation || ev.city || 'TBA')} ${near}</div>
+              <div class="tour-event-venue">${escapeHtml(ev.venue)}${ev.title && ev.title.toLowerCase() !== artistName.toLowerCase() ? ` • ${escapeHtml(ev.title)}` : ''}</div>
+            </div>
+            <div class="tour-event-cta">
+              ${price}
+              ${ev.url ? `<a class="tour-tickets-btn" href="${escapeHtml(ev.url)}" target="_blank" rel="noopener">Tickets ↗</a>` : ''}
+            </div>
+          </div>
+        `;
+      }).join('');
+      body.innerHTML = headerHtml + `<div class="tour-events-list">${rowsHtml}</div>` + extLinks;
+    }
+
+    body.querySelectorAll('.tour-filter-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        renderTourModalContent(data, btn.getAttribute('data-near') === '1');
+      });
+    });
+  }
+
+  async function openArtistTourDates(artistName) {
+    const clean = String(artistName || '').trim();
+    if (!clean) return;
+    const modal = $('tour-modal');
+    if (!modal) return;
+    modal.classList.remove('hidden');
+    setTourModalMode('artist');
+    if ($('tour-modal-title')) $('tour-modal-title').textContent = `${clean} — Tour Dates`;
+    if ($('tour-search-input')) $('tour-search-input').value = clean;
+    if ($('tour-modal-body')) $('tour-modal-body').innerHTML = `<div class="radio-dir-empty">Looking up upcoming shows for ${escapeHtml(clean)}…</div>`;
+    try {
+      const r = await fetch(`/api/tour-dates?artist=${encodeURIComponent(clean)}`, { headers: userApiHeaders() });
+      const data = await r.json();
+      if (!r.ok) throw new Error(data.error || 'Could not load tour dates');
+      renderTourModalContent(data, false);
+    } catch (err) {
+      if ($('tour-modal-body')) $('tour-modal-body').innerHTML = `<div class="radio-dir-empty">Could not load tour dates: ${escapeHtml(err.message)}</div>`;
+    }
+  }
+
+  $('player-tour-btn')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const a = getCurrentPlayingArtist();
+    if (a) openArtistTourDates(a);
+  });
+  $('np-tour-btn')?.addEventListener('click', () => {
+    const a = getCurrentPlayingArtist();
+    if (a) openArtistTourDates(a);
+  });
+  $('tour-modal-close')?.addEventListener('click', () => $('tour-modal')?.classList.add('hidden'));
+  $('tour-modal')?.addEventListener('click', (e) => {
+    if (e.target.id === 'tour-modal') $('tour-modal').classList.add('hidden');
+  });
+  const LOCAL_CITY_KEY = 'naviffy_local_shows_city_v1';
+  let localShowsCity = localStorage.getItem(LOCAL_CITY_KEY) || 'Boston, MA';
+  let tourModalMode = 'artist';
+  let bostonShowsData = null;
+  let bostonSourceFilter = 'all';
+  let bostonTextFilter = '';
+
+  function shortCityLabel(full) {
+    return String(full || 'Boston').split(',')[0].split('/')[0].trim() || 'Boston';
+  }
+
+  function syncLocalCityLabels() {
+    const short = shortCityLabel(localShowsCity);
+    const sb = $('sidebar-local-shows-label');
+    if (sb) sb.textContent = `${short} This Week`;
+    const tab = $('tour-tab-boston');
+    if (tab) tab.textContent = `📍 ${short} This Week`;
+  }
+  syncLocalCityLabels();
+
+  function setTourModalMode(mode) {
+    tourModalMode = mode;
+    $('tour-tab-artist')?.classList.toggle('active', mode === 'artist');
+    $('tour-tab-boston')?.classList.toggle('active', mode === 'boston');
+    $('local-city-bar')?.classList.toggle('hidden', mode !== 'boston');
+    const inp = $('tour-search-input');
+    const submitBtn = $('tour-search-form')?.querySelector('button[type="submit"]');
+    if (mode === 'boston') {
+      const cityLabel = bostonShowsData?.city || localShowsCity;
+      if ($('tour-modal-title')) $('tour-modal-title').textContent = `${shortCityLabel(cityLabel)} Live Music`;
+      if ($('tour-modal-sub')) {
+        $('tour-modal-sub').textContent = bostonShowsData?.isBoston !== false
+          ? 'Local clubs (BostonShows.org) + touring venues (SeatGeek) • Next 10 days'
+          : `Upcoming concerts within 25 mi of ${cityLabel} (SeatGeek) • Next 14 days`;
+      }
+      if ($('local-city-input')) $('local-city-input').value = cityLabel;
+      if (inp) {
+        inp.value = bostonTextFilter;
+        inp.placeholder = 'Filter by band, venue, city, or genre...';
+      }
+      if (submitBtn) submitBtn.textContent = 'Filter';
+    } else {
+      if ($('tour-modal-sub')) $('tour-modal-sub').textContent = 'Live dates, cities & venues via SeatGeek';
+      if (inp) inp.placeholder = 'Search any band or artist...';
+      if (submitBtn) submitBtn.textContent = 'Search';
+    }
+  }
+
+  function renderBostonShowsContent() {
+    const body = $('tour-modal-body');
+    if (!body || !bostonShowsData) return;
+    const all = Array.isArray(bostonShowsData.events) ? bostonShowsData.events : [];
+    const q = bostonTextFilter.trim().toLowerCase();
+    const filtered = all.filter((e) => {
+      if (bostonSourceFilter !== 'all' && e.source !== bostonSourceFilter) return false;
+      if (q) {
+        const hay = `${e.title} ${e.venue} ${e.city} ${e.genre}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    const c = bostonShowsData.counts || {};
+    const filterBar = bostonShowsData.isBoston
+      ? `
+        <div class="tour-filter-pills" style="flex-wrap:wrap">
+          <button type="button" class="tour-filter-btn ${bostonSourceFilter === 'all' ? 'active' : ''}" data-bsrc="all">All (${c.total || all.length})</button>
+          <button type="button" class="tour-filter-btn ${bostonSourceFilter === 'bostonshows' ? 'active' : ''}" data-bsrc="bostonshows">🎸 Local Clubs (${c.bostonshows || 0})</button>
+          <button type="button" class="tour-filter-btn ${bostonSourceFilter === 'seatgeek' ? 'active' : ''}" data-bsrc="seatgeek">🎫 Touring / Venues (${c.seatgeek || 0})</button>
+        </div>
+      `
+      : `<div style="font-size:12px;color:var(--text-secondary)">${filtered.length} upcoming concert${filtered.length === 1 ? '' : 's'} near <strong>${escapeHtml(bostonShowsData.city || localShowsCity)}</strong></div>`;
+
+    const cityEnc = encodeURIComponent(shortCityLabel(bostonShowsData.city || localShowsCity));
+    const extLinks = bostonShowsData.isBoston
+      ? `
+        <div class="tour-ext-links">
+          <a href="https://bostonshows.org/" target="_blank" rel="noopener">BostonShows.org ↗</a>
+          <a href="https://do617.com/events/live-music/today" target="_blank" rel="noopener">Do617 ↗</a>
+          <a href="https://dice.fm/" target="_blank" rel="noopener">DICE Boston ↗</a>
+          <a href="https://www.thebostoncalendar.com/events?category=Music" target="_blank" rel="noopener">Boston Calendar ↗</a>
+        </div>
+      `
+      : `
+        <div class="tour-ext-links">
+          <a href="https://seatgeek.com/cities/${cityEnc.toLowerCase()}/concerts" target="_blank" rel="noopener">SeatGeek ${escapeHtml(shortCityLabel(bostonShowsData.city))} ↗</a>
+          <a href="https://www.bandsintown.com/?came_from=257" target="_blank" rel="noopener">Bandsintown ↗</a>
+          <a href="https://www.songkick.com/search?query=${cityEnc}&type=locations" target="_blank" rel="noopener">Songkick ↗</a>
+          <a href="https://dice.fm/" target="_blank" rel="noopener">DICE ↗</a>
+        </div>
+      `;
+
+    if (!filtered.length) {
+      body.innerHTML = filterBar + '<div class="radio-dir-empty">No matching shows found for that filter.</div>' + extLinks;
+    } else {
+      const rows = filtered.slice(0, 80).map((ev) => {
+        const dt = formatTourDateBadge(ev.date);
+        const srcBadge = ev.source === 'bostonshows'
+          ? '<span class="boston-src-badge local">Local Club</span>'
+          : '<span class="boston-src-badge sg">SeatGeek</span>';
+        const extras = [ev.time, ev.genre && ev.genre !== 'other' ? ev.genre : '', ev.ages].filter(Boolean).join(' • ');
+        const price = ev.lowestPrice ? `<span class="tour-price-pill">From $${ev.lowestPrice}</span>` : '';
+        return `
+          <div class="tour-event-row">
+            <div class="tour-date-box">
+              <div class="tour-date-mon">${dt.mon}</div>
+              <div class="tour-date-day">${dt.day}</div>
+              <div class="tour-date-yr">${dt.yr}</div>
+            </div>
+            <div class="tour-event-info">
+              <div class="tour-event-city">${escapeHtml(ev.title)} ${srcBadge}</div>
+              <div class="tour-event-venue">${escapeHtml([ev.venue, ev.city].filter(Boolean).join(' • '))}${extras ? ` • ${escapeHtml(extras)}` : ''}</div>
+            </div>
+            <div class="tour-event-cta">
+              ${price}
+              ${ev.url ? `<a class="tour-tickets-btn" href="${escapeHtml(ev.url)}" target="_blank" rel="noopener">Info ↗</a>` : ''}
+            </div>
+          </div>
+        `;
+      }).join('');
+      body.innerHTML = filterBar + `<div class="tour-events-list">${rows}</div>` + extLinks;
+    }
+
+    body.querySelectorAll('[data-bsrc]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        bostonSourceFilter = btn.getAttribute('data-bsrc') || 'all';
+        renderBostonShowsContent();
+      });
+    });
+  }
+
+  async function loadLocalShowsForCity(cityName) {
+    const clean = String(cityName || localShowsCity || 'Boston, MA').trim() || 'Boston, MA';
+    localShowsCity = clean;
+    localStorage.setItem(LOCAL_CITY_KEY, clean);
+    bostonSourceFilter = 'all';
+    syncLocalCityLabels();
+    setTourModalMode('boston');
+    if ($('tour-modal-body')) {
+      $('tour-modal-body').innerHTML = `<div class="radio-dir-empty">Loading live shows near ${escapeHtml(clean)}…</div>`;
+    }
+    try {
+      const r = await fetch(`/api/local-shows?city=${encodeURIComponent(clean)}`, { headers: userApiHeaders() });
+      const data = await r.json();
+      if (!r.ok) throw new Error(data.error || 'Could not load shows for that city');
+      bostonShowsData = data;
+      if (data.city) {
+        localShowsCity = data.city;
+        localStorage.setItem(LOCAL_CITY_KEY, data.city);
+        syncLocalCityLabels();
+      }
+      setTourModalMode('boston');
+      renderBostonShowsContent();
+    } catch (err) {
+      if ($('tour-modal-body')) {
+        $('tour-modal-body').innerHTML = `<div class="radio-dir-empty">Could not load shows: ${escapeHtml(err.message)}</div>`;
+      }
+    }
+  }
+
+  async function openBostonShowsModal() {
+    const modal = $('tour-modal');
+    if (!modal) return;
+    modal.classList.remove('hidden');
+    setTourModalMode('boston');
+    if (bostonShowsData && bostonShowsData.city?.toLowerCase() === localShowsCity.toLowerCase()) {
+      renderBostonShowsContent();
+      return;
+    }
+    await loadLocalShowsForCity(localShowsCity);
+  }
+
+  $('sidebar-local-shows-btn')?.addEventListener('click', openBostonShowsModal);
+  $('local-city-form')?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const val = ($('local-city-input')?.value || '').trim();
+    if (val) loadLocalShowsForCity(val);
+  });
+  document.querySelectorAll('.city-chip').forEach((chip) => {
+    chip.addEventListener('click', () => {
+      const c = chip.getAttribute('data-city');
+      if (c) loadLocalShowsForCity(c);
+    });
+  });
+
+  $('tour-tab-artist')?.addEventListener('click', () => {
+    setTourModalMode('artist');
+    const a = getCurrentPlayingArtist() || ($('tour-search-input')?.value || '').trim();
+    if (a) openArtistTourDates(a);
+    else if ($('tour-modal-body')) $('tour-modal-body').innerHTML = '<div class="radio-dir-empty">Search any artist above to see their upcoming tour dates.</div>';
+  });
+  $('tour-tab-boston')?.addEventListener('click', openBostonShowsModal);
+  $('tour-search-input')?.addEventListener('input', (e) => {
+    if (tourModalMode === 'boston') {
+      bostonTextFilter = e.target.value || '';
+      renderBostonShowsContent();
+    }
+  });
+  $('tour-search-form')?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    if (tourModalMode === 'boston') {
+      bostonTextFilter = $('tour-search-input')?.value || '';
+      renderBostonShowsContent();
+    } else {
+      openArtistTourDates($('tour-search-input')?.value);
     }
   });
 
@@ -1494,7 +2381,7 @@
     try {
       const res = await fetch('/api/radio-identify', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: userApiHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           streamUrl: station.streamUrl,
           apiToken: state.settings.auddToken || ''
@@ -2536,9 +3423,9 @@
     });
     card.querySelector('.radio-delete-btn').addEventListener('click', async (e) => {
       e.stopPropagation();
-      if (!confirm(`Delete "${station.name}" from Navidrome?`)) return;
+      if (!confirm(`Delete "${station.name}" from your stations?`)) return;
       try {
-        await api('deleteInternetRadioStation', { id: station.id });
+        await deleteUserStation(station.id);
         showToast('Station deleted');
         await loadRadios();
         if (state.view === 'radio') renderRadio();
@@ -2722,6 +3609,302 @@
     }
   }
 
+  function radioHistoryJobKey(entry) {
+    return `${String(entry?.artist || '').trim().toLowerCase()}|${String(entry?.title || '').trim().toLowerCase()}`;
+  }
+
+  function normTrackTokens(str) {
+    return String(str || '')
+      .toLowerCase()
+      .replace(/\([^)]*\)|\[[^\]]*\]/g, ' ')
+      .replace(/[^a-z0-9\s]/g, ' ')
+      .split(/\s+/)
+      .filter((w) => w.length >= 2 && !['the', 'and', 'feat', 'ft', 'remaster', 'remastered', 'live'].includes(w));
+  }
+
+  async function findSongInNavidrome(artist, title, forceRefresh = false) {
+    const key = radioHistoryJobKey({ artist, title });
+    if (!title) return null;
+    if (!forceRefresh && key in state.radioLibraryMatches && state.radioLibraryMatches[key] !== 'checking') {
+      return state.radioLibraryMatches[key] || null;
+    }
+    if (!forceRefresh && state.radioLibraryMatches[key] === 'checking') {
+      return null;
+    }
+    state.radioLibraryMatches[key] = 'checking';
+    try {
+      const cleanTitle = cleanSoulseekQuery('', title) || title;
+      const sub = await api('search3', { query: cleanTitle, songCount: 15, artistCount: 0, albumCount: 0 });
+      const songs = sub?.searchResult3?.song || [];
+      const titleToks = normTrackTokens(title);
+      const artistToks = normTrackTokens(artist);
+
+      let best = null;
+      let bestScore = 0;
+      for (const s of songs) {
+        const sTitle = String(s.title || '').toLowerCase();
+        const sArtist = String(s.artist || '').toLowerCase();
+        if (!titleToks.length) continue;
+        const tHits = titleToks.filter((t) => sTitle.includes(t)).length;
+        const tRatio = tHits / titleToks.length;
+        if (tRatio < 0.75) continue;
+        let score = tRatio * 60;
+        if (artistToks.length) {
+          const aHits = artistToks.filter((a) => sArtist.includes(a)).length;
+          const aRatio = aHits / artistToks.length;
+          if (aRatio < 0.5) continue;
+          score += aRatio * 40;
+        }
+        if (score > bestScore) {
+          bestScore = score;
+          best = s;
+        }
+      }
+      state.radioLibraryMatches[key] = best || false;
+      return best;
+    } catch {
+      delete state.radioLibraryMatches[key];
+      return null;
+    }
+  }
+
+  async function checkLiveRadioLibraryMatch(meta) {
+    if (!meta?.title) return;
+    const song = await findSongInNavidrome(meta.artist, meta.title);
+    const cur = state.radioNowPlaying;
+    if (!cur || radioHistoryJobKey(cur) !== radioHistoryJobKey(meta)) return;
+    const label = song ? '▶ In Library' : 'Soulseek ↗';
+    const pBtn = $('player-slsk-btn');
+    const npBtn = $('np-slsk-btn');
+    if (pBtn) {
+      pBtn.textContent = label;
+      pBtn.classList.toggle('is-in-library', Boolean(song));
+    }
+    if (npBtn) {
+      npBtn.textContent = label;
+      npBtn.classList.toggle('is-in-library', Boolean(song));
+    }
+  }
+
+  function checkRadioHistoryLibraryMatches() {
+    const unchecked = state.radioHistory.filter((e) => {
+      const k = radioHistoryJobKey(e);
+      return !(k in state.radioLibraryMatches);
+    });
+    if (!unchecked.length) return;
+    let changed = false;
+    Promise.all(
+      unchecked.slice(0, 15).map(async (entry) => {
+        const match = await findSongInNavidrome(entry.artist, entry.title);
+        if (match) changed = true;
+      })
+    ).then(() => {
+      if (changed && state.view === 'radio') renderRadioHistoryList();
+    });
+  }
+
+  async function triggerNavidromeScanAndAwaitTrack(key, artist, title) {
+    try {
+      await api('startScan');
+    } catch {
+      // ignore if user lacks scan permission; scheduled scan will still pick it up
+    }
+    for (let i = 0; i < 6; i++) {
+      await new Promise((r) => setTimeout(r, i === 0 ? 2500 : 3000));
+      const song = await findSongInNavidrome(artist, title, true);
+      if (song) {
+        const cur = state.radioDownloadJobs[key];
+        if (cur) {
+          cur.status = 'ready';
+          cur.percent = 100;
+        }
+        showToast(`"${title}" is ready in your library — click to play!`);
+        if (state.view === 'radio') renderRadioHistoryList(); if (state.aiPlaylist && !$('ai-playlist-modal')?.classList.contains('hidden')) renderAiPlaylistResults(); updateNowPlayingAlbumBtns(state.currentItem?.type === 'radio', state.radioNowPlaying);
+        return;
+      }
+    }
+    const cur = state.radioDownloadJobs[key];
+    if (cur && cur.status === 'scanning') {
+      cur.status = 'completed';
+      if (state.view === 'radio') renderRadioHistoryList(); if (state.aiPlaylist && !$('ai-playlist-modal')?.classList.contains('hidden')) renderAiPlaylistResults(); updateNowPlayingAlbumBtns(state.currentItem?.type === 'radio', state.radioNowPlaying);
+    }
+  }
+
+  function pollRadioDownloadStatus(key, slskdUrl, username, filename) {
+    const job = state.radioDownloadJobs[key];
+    if (!job) return;
+    if (job.timer) clearInterval(job.timer);
+    let ticks = 0;
+    job.timer = setInterval(async () => {
+      ticks += 1;
+      const cur = state.radioDownloadJobs[key];
+      if (!cur || cur.status === 'completed' || cur.status === 'scanning' || cur.status === 'ready' || cur.status === 'error' || ticks > 60) {
+        clearInterval(job.timer);
+        return;
+      }
+      try {
+        const qs = new URLSearchParams({ slskdUrl: slskdUrl || '', username: username || '', filename: filename || '' });
+        const r = await fetch(`/api/slskd-download-status?${qs.toString()}`, { headers: userApiHeaders() });
+        const data = await r.json();
+        if (data.completed) {
+          cur.status = 'scanning';
+          cur.percent = 100;
+          clearInterval(job.timer);
+          showToast(`Downloaded "${cur.title}" — syncing Navidrome library…`);
+          if (state.view === 'radio') renderRadioHistoryList(); if (state.aiPlaylist && !$('ai-playlist-modal')?.classList.contains('hidden')) renderAiPlaylistResults(); updateNowPlayingAlbumBtns(state.currentItem?.type === 'radio', state.radioNowPlaying);
+          triggerNavidromeScanAndAwaitTrack(key, cur.artist, cur.title);
+        } else if (data.failed) {
+          cur.status = 'error';
+          cur.reason = data.state || 'Transfer failed';
+          clearInterval(job.timer);
+          if (state.view === 'radio') renderRadioHistoryList(); if (state.aiPlaylist && !$('ai-playlist-modal')?.classList.contains('hidden')) renderAiPlaylistResults(); updateNowPlayingAlbumBtns(state.currentItem?.type === 'radio', state.radioNowPlaying);
+        } else if (data.found) {
+          cur.status = 'downloading';
+          cur.percent = Number(data.percentComplete || 0);
+          if (state.view === 'radio') renderRadioHistoryList(); if (state.aiPlaylist && !$('ai-playlist-modal')?.classList.contains('hidden')) renderAiPlaylistResults(); updateNowPlayingAlbumBtns(state.currentItem?.type === 'radio', state.radioNowPlaying);
+        }
+      } catch {
+        // ignore transient poll errors
+      }
+    }, 2500);
+  }
+
+  async function autoDownloadRadioTrack(entry) {
+    const key = radioHistoryJobKey(entry);
+    const libSong = state.radioLibraryMatches[key];
+    if (libSong && typeof libSong === 'object') {
+      playSongList([libSong], 0);
+      showToast(`Playing "${libSong.title}" from your library`);
+      return;
+    }
+
+    const existing = state.radioDownloadJobs[key];
+    if (existing && (existing.status === 'searching' || existing.status === 'downloading' || existing.status === 'scanning')) {
+      return;
+    }
+    if (existing && (existing.status === 'not_found' || existing.status === 'error')) {
+      openInSoulseek(entry.artist, entry.title);
+      return;
+    }
+
+    const base = getEffectiveSlskdUrl();
+    const query = cleanSoulseekQuery(entry.artist, entry.title) || [entry.artist, entry.title].filter(Boolean).join(' ');
+    state.radioDownloadJobs[key] = {
+      status: 'searching',
+      title: entry.title,
+      artist: entry.artist,
+      percent: 0,
+      format: ''
+    };
+    if (state.view === 'radio') renderRadioHistoryList(); if (state.aiPlaylist && !$('ai-playlist-modal')?.classList.contains('hidden')) renderAiPlaylistResults(); updateNowPlayingAlbumBtns(state.currentItem?.type === 'radio', state.radioNowPlaying);
+    showToast(`Searching Soulseek for "${entry.title}"...`);
+
+    try {
+      const r = await fetch('/api/slskd-auto-download', {
+        method: 'POST',
+        headers: userApiHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          artist: entry.artist || '',
+          title: entry.title || '',
+          query,
+          slskdUrl: base
+        })
+      });
+      const res = await r.json();
+      if (!r.ok) throw new Error(res.error || 'Auto-download failed');
+
+      if (res.queued && res.file) {
+        const fmt = res.file.ext === 'FLAC'
+          ? 'FLAC'
+          : res.file.bitRate
+            ? `${res.file.bitRate}k ${res.file.ext}`
+            : res.file.ext || '';
+        state.radioDownloadJobs[key] = {
+          status: 'downloading',
+          title: entry.title,
+          artist: entry.artist,
+          percent: 0,
+          format: fmt,
+          username: res.file.username,
+          filename: res.file.filename,
+          shortName: res.file.shortName
+        };
+        state.stats.soulseekDownloads += 1;
+        saveStats();
+        showToast(`Downloading ${res.file.shortName}${fmt ? ` (${fmt})` : ''}…`);
+        if (state.view === 'radio') renderRadioHistoryList(); if (state.aiPlaylist && !$('ai-playlist-modal')?.classList.contains('hidden')) renderAiPlaylistResults(); updateNowPlayingAlbumBtns(state.currentItem?.type === 'radio', state.radioNowPlaying);
+        pollRadioDownloadStatus(key, base, res.file.username, res.file.filename);
+      } else {
+        state.radioDownloadJobs[key] = {
+          status: 'not_found',
+          title: entry.title,
+          artist: entry.artist,
+          reason: res.reason || 'No auto-match found'
+        };
+        showToast(`No auto-match for "${entry.title}" — click Browse to pick manually`);
+        if (state.view === 'radio') renderRadioHistoryList(); if (state.aiPlaylist && !$('ai-playlist-modal')?.classList.contains('hidden')) renderAiPlaylistResults(); updateNowPlayingAlbumBtns(state.currentItem?.type === 'radio', state.radioNowPlaying);
+      }
+    } catch (err) {
+      state.radioDownloadJobs[key] = {
+        status: 'error',
+        title: entry.title,
+        artist: entry.artist,
+        reason: err.message
+      };
+      showToast(`Soulseek error: ${err.message}`);
+      if (state.view === 'radio') renderRadioHistoryList(); if (state.aiPlaylist && !$('ai-playlist-modal')?.classList.contains('hidden')) renderAiPlaylistResults(); updateNowPlayingAlbumBtns(state.currentItem?.type === 'radio', state.radioNowPlaying);
+    }
+  }
+
+  async function autoDownloadFullAlbum(entry) {
+    const key = radioHistoryJobKey(entry);
+    const cur = state.radioAlbumJobs[key];
+    if (cur && (cur.status === 'searching' || cur.status === 'queued')) return;
+
+    state.radioAlbumJobs[key] = { status: 'searching' };
+    if (state.view === 'radio') renderRadioHistoryList();
+    if (state.aiPlaylist && !$('ai-playlist-modal')?.classList.contains('hidden')) renderAiPlaylistResults(); updateNowPlayingAlbumBtns(state.currentItem?.type === 'radio', state.radioNowPlaying);
+    showToast(`Finding full album for "${entry.title}" on Soulseek…`);
+
+    try {
+      const r = await fetch('/api/slskd-auto-album', {
+        method: 'POST',
+        headers: userApiHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          artist: entry.artist || '',
+          title: entry.title || '',
+          album: entry.album || '',
+          slskdUrl: getEffectiveSlskdUrl()
+        })
+      });
+      const res = await r.json();
+      if (!r.ok) throw new Error(res.error || 'Album lookup failed');
+
+      if (res.queued) {
+        state.radioAlbumJobs[key] = {
+          status: 'queued',
+          album: res.album,
+          trackCount: res.trackCount,
+          format: res.format
+        };
+        state.stats.soulseekDownloads += Number(res.trackCount || 1);
+        saveStats();
+        showToast(`Queued full album "${res.album}" (${res.trackCount} ${res.format || ''} tracks) — check Downloads drawer!`);
+        refreshSlskdBadge();
+        setTimeout(() => { api('startScan').catch(() => {}); }, 25000);
+      } else {
+        state.radioAlbumJobs[key] = { status: 'not_found', reason: res.reason };
+        showToast(res.reason || 'No complete album folder found — try Browse');
+      }
+    } catch (err) {
+      state.radioAlbumJobs[key] = { status: 'error', reason: err.message };
+      showToast(`Album download error: ${err.message}`);
+    }
+
+    if (state.view === 'radio') renderRadioHistoryList();
+    if (state.aiPlaylist && !$('ai-playlist-modal')?.classList.contains('hidden')) renderAiPlaylistResults(); updateNowPlayingAlbumBtns(state.currentItem?.type === 'radio', state.radioNowPlaying);
+  }
+
   function renderRadioHistoryList() {
     const wrap = $('radio-history-container');
     if (!wrap) return;
@@ -2732,7 +3915,10 @@
     wrap.innerHTML = `
       <section class="section history-section">
         <div class="section-header">
-          <h2>Recently Heard on Radio</h2>
+          <div>
+            <h2>Recently Heard on Radio</h2>
+            <div class="history-hint">Synced across devices · Click any song to play from your library or auto-download via Soulseek</div>
+          </div>
           <button id="clear-radio-history-btn" class="btn-ghost-sm">Clear</button>
         </div>
         <div class="history-list"></div>
@@ -2741,20 +3927,82 @@
     wrap.querySelector('#clear-radio-history-btn').addEventListener('click', clearRadioHistory);
     const list = wrap.querySelector('.history-list');
     state.radioHistory.forEach((entry) => {
+      const key = radioHistoryJobKey(entry);
+      const job = state.radioDownloadJobs[key];
+      const libVal = state.radioLibraryMatches[key];
+      const libSong = libVal && typeof libVal === 'object' ? libVal : null;
       const row = document.createElement('div');
-      row.className = 'history-row';
+      row.className = 'history-row history-clickable' + (libSong ? ' hist-in-library' : job ? ` hist-state-${job.status}` : '');
+      row.title = libSong ? 'Click to play from your Navidrome library' : 'Click to automatically search & download via Soulseek';
       const copyText = entry.artist ? `${entry.artist} - ${entry.title}` : entry.title;
+
+      let dlLabel = '⬇ Download';
+      let dlClass = 'slsk-auto-btn';
+      let dlDisabled = false;
+      if (libSong) {
+        dlLabel = '▶ Play in Library';
+        dlClass += ' is-library';
+      } else if (job?.status === 'searching') {
+        dlLabel = 'Searching…';
+        dlClass += ' is-busy';
+        dlDisabled = true;
+      } else if (job?.status === 'downloading') {
+        const pct = job.percent > 0 ? ` ${job.percent}%` : '';
+        const fmt = job.format ? ` · ${job.format}` : '';
+        dlLabel = `Downloading${pct}${fmt}`;
+        dlClass += ' is-downloading';
+        dlDisabled = true;
+      } else if (job?.status === 'scanning') {
+        dlLabel = 'Syncing Library…';
+        dlClass += ' is-busy';
+        dlDisabled = true;
+      } else if (job?.status === 'completed') {
+        dlLabel = `Downloaded ✓${job.format ? ` · ${job.format}` : ''}`;
+        dlClass += ' is-done';
+        dlDisabled = true;
+      } else if (job?.status === 'not_found') {
+        dlLabel = 'No Match · Browse';
+        dlClass += ' is-warn';
+      } else if (job?.status === 'error') {
+        dlLabel = 'Retry · Browse';
+        dlClass += ' is-warn';
+      }
+
       row.innerHTML = `
         <div class="history-meta">
-          <div class="history-title">${escapeHtml(entry.title)}</div>
+          <div class="history-title">${escapeHtml(entry.title)}${libSong ? ' <span class="lib-owned-badge">In Library</span>' : ''}</div>
           <div class="history-sub">${escapeHtml(entry.artist || 'Unknown Artist')} • ${escapeHtml(entry.station)} • ${formatRelativeTime(entry.ts)}</div>
         </div>
-        <div style="display:flex;gap:6px;flex-shrink:0">
-          <button class="copy-btn" title="Copy Artist - Title">Copy</button>
-          <button class="slsk-pill-btn hist-slsk-btn" title="Copy &amp; open Soulseek search">Soulseek ↗</button>
+        <div class="history-actions">
+          <button type="button" class="${dlClass}" ${dlDisabled ? 'disabled' : ''} title="${libSong ? 'Play this track from your Navidrome library' : 'Automatically find &amp; download best Soulseek match'}">${escapeHtml(dlLabel)}</button>
+          <button type="button" class="slsk-album-btn ${state.radioAlbumJobs[key]?.status === 'searching' ? 'is-busy' : state.radioAlbumJobs[key]?.status === 'queued' ? 'is-done' : ''}" ${state.radioAlbumJobs[key]?.status === 'searching' || state.radioAlbumJobs[key]?.status === 'queued' ? 'disabled' : ''} title="Find &amp; download full album via Soulseek">${escapeHtml(state.radioAlbumJobs[key]?.status === 'searching' ? 'Finding…' : state.radioAlbumJobs[key]?.status === 'queued' ? `Album (${state.radioAlbumJobs[key].trackCount}) ✓` : '💿 Album')}</button>
+          ${entry.artist ? '<button type="button" class="tour-pill-btn hist-tour-btn" title="See upcoming tour dates &amp; cities">🎫 Tour</button>' : ''}
+          <button type="button" class="slsk-pill-btn hist-slsk-btn" title="Browse Soulseek results manually">Browse</button>
+          <button type="button" class="copy-btn" title="Copy Artist - Title">Copy</button>
         </div>
       `;
-      row.querySelector('.copy-btn').addEventListener('click', async () => {
+
+      row.addEventListener('click', () => {
+        autoDownloadRadioTrack(entry);
+      });
+      row.querySelector('.slsk-auto-btn').addEventListener('click', (e) => {
+        e.stopPropagation();
+        autoDownloadRadioTrack(entry);
+      });
+      row.querySelector('.slsk-album-btn').addEventListener('click', (e) => {
+        e.stopPropagation();
+        autoDownloadFullAlbum(entry);
+      });
+      row.querySelector('.hist-tour-btn')?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        openArtistTourDates(entry.artist);
+      });
+      row.querySelector('.hist-slsk-btn').addEventListener('click', (e) => {
+        e.stopPropagation();
+        openInSoulseek(entry.artist, entry.title);
+      });
+      row.querySelector('.copy-btn').addEventListener('click', async (e) => {
+        e.stopPropagation();
         try {
           await navigator.clipboard.writeText(copyText);
           showToast(`Copied "${copyText}"`);
@@ -2762,11 +4010,9 @@
           showToast(copyText);
         }
       });
-      row.querySelector('.hist-slsk-btn').addEventListener('click', () => {
-        openInSoulseek(entry.artist, entry.title);
-      });
       list.appendChild(row);
     });
+    checkRadioHistoryLibraryMatches();
   }
 
   function renderRadioHealthBadgeHtml(stationId) {
@@ -2986,7 +4232,7 @@
         saveBtn.disabled = true;
         saveBtn.textContent = 'Saving...';
         try {
-          await api('createInternetRadioStation', {
+          await createUserStation({
             name: ch.name,
             streamUrl: ch.streamUrl,
             homepageUrl: ch.homepageUrl || ''
@@ -3016,6 +4262,7 @@
       <div class="section-header" style="margin-bottom:10px">
         <h2>Live Music Archive <span style="font-size:13px;font-weight:500;color:var(--text-secondary)">• 250,000+ free shows on archive.org</span></h2>
       </div>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px;flex-wrap:wrap"><span style="font-size:12px;color:var(--text-secondary)">Archive.org live recordings • or browse upcoming local shows:</span><button type="button" id="open-boston-shows-btn" class="tour-pill-btn">📍 Boston Shows This Week</button></div>
       <form id="concert-search-form" class="concert-search-bar">
         <input type="search" id="concert-q-input" class="radio-filter-input" placeholder="Search artist, band, or venue (e.g. Grateful Dead, Red Rocks)..." value="${escapeHtml(state.concertQuery || '')}" />
         <input type="text" id="concert-year-input" class="radio-filter-input" style="width:92px" placeholder="Year" maxlength="4" value="${escapeHtml(state.concertYear || '')}" />
@@ -3080,6 +4327,7 @@
       }
     };
 
+    $('open-boston-shows-btn')?.addEventListener('click', openBostonShowsModal);
     $('concert-search-form').addEventListener('submit', (e) => {
       e.preventDefault();
       runSearch();
@@ -3229,7 +4477,7 @@
               return;
             }
             addBtn.textContent = 'Adding...';
-            await api('createInternetRadioStation', {
+            await createUserStation({
               name: st.name,
               streamUrl: probe.finalUrl || st.streamUrl,
               homepageUrl: st.homepageUrl || ''
@@ -3290,7 +4538,7 @@
     const streamUrl = $('radio-url').value.trim();
     const homepageUrl = $('radio-home').value.trim();
     try {
-      await api('createInternetRadioStation', { name, streamUrl, homepageUrl });
+      await createUserStation({ name, streamUrl, homepageUrl });
       $('radio-form').reset();
       $('radio-modal').classList.add('hidden');
       showToast(`Added ${name}`);
@@ -3398,7 +4646,7 @@
       autoReconnect: $('edit-radio-reconnect').value === 'true'
     };
     try {
-      await api('updateInternetRadioStation', { id, name, streamUrl, homepageUrl });
+      await updateUserStation({ id, name, streamUrl, homepageUrl });
       saveStationPref(id, pref);
       $('radio-edit-modal').classList.add('hidden');
       showToast(`Saved ${name}`);
@@ -3836,7 +5084,7 @@
         }
         const res = await fetch('/api/podcasts/subscriptions', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: userApiHeaders({ 'Content-Type': 'application/json' }),
           body: JSON.stringify({ items })
         }).then((r) => r.json());
         state.podcasts = res.subscriptions || state.podcasts;
@@ -4602,7 +5850,8 @@
   // --- Podcasts Engine, Views & Modal ---
   async function loadPodcastState() {
     try {
-      const data = await fetch('/api/podcasts/state').then((r) => r.json());
+      await detectAdminRole();
+      const data = await fetch('/api/podcasts/state', { headers: userApiHeaders() }).then((r) => r.json());
       state.podcasts = Array.isArray(data.subscriptions) ? data.subscriptions : [];
       state.podcastProgress = data.progress && typeof data.progress === 'object' ? data.progress : {};
     } catch {
@@ -4695,7 +5944,7 @@
     try {
       await fetch('/api/podcasts/progress', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: userApiHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(payload)
       });
     } catch {
@@ -4931,7 +6180,7 @@
       }
       $('pod-unsub-btn').addEventListener('click', async () => {
         if (!confirm(`Unsubscribe from "${show.title}"?`)) return;
-        const res = await fetch(`/api/podcasts/subscriptions?id=${encodeURIComponent(show.id)}`, { method: 'DELETE' }).then((r) => r.json());
+        const res = await fetch(`/api/podcasts/subscriptions?id=${encodeURIComponent(show.id)}`, { method: 'DELETE', headers: userApiHeaders() }).then((r) => r.json());
         state.podcasts = res.subscriptions || [];
         showToast(`Unsubscribed from ${show.title}`);
         navigate('podcasts', null, false);
@@ -4980,7 +6229,7 @@
           const nextDone = !prog?.completed;
           await fetch('/api/podcasts/progress', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: userApiHeaders({ 'Content-Type': 'application/json' }),
             body: JSON.stringify({
               guid: ep.guid,
               showId: show.id,
@@ -5051,7 +6300,7 @@
           try {
             const res = await fetch('/api/podcasts/subscriptions', {
               method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
+              headers: userApiHeaders({ 'Content-Type': 'application/json' }),
               body: JSON.stringify(pod)
             }).then((r) => r.json());
             state.podcasts = res.subscriptions || state.podcasts;
@@ -5089,7 +6338,7 @@
       if (feed.error) throw new Error(feed.detail || feed.error);
       const res = await fetch('/api/podcasts/subscriptions', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: userApiHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           title: feed.title,
           author: feed.author,
@@ -5800,6 +7049,7 @@
       { title: 'Go to Podcasts', sub: 'Navigation', badge: 'View', run: () => navigate('podcasts') },
       { title: 'Go to Audiobooks', sub: 'Navigation', badge: 'View', run: () => navigate('audiobooks') },
       { title: 'Go to Live Concerts', sub: 'Internet Archive (250k+ Shows)', badge: 'View', run: () => navigate('concerts') },
+      { title: 'Boston Live Shows This Week', sub: 'Local clubs (BostonShows.org) + SeatGeek Boston', badge: 'Live', run: () => openBostonShowsModal() },
       { title: 'Go to Your Library', sub: 'Navigation', badge: 'View', run: () => navigate('library') },
       { title: 'Open Play Queue', sub: 'Navigation', badge: 'Q', run: () => navigate('queue') },
       { title: 'Open Stats', sub: 'Navigation', badge: 'View', run: () => navigate('stats') },
