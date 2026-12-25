@@ -2215,6 +2215,54 @@ async function getLocalShowsForCity(rawCity = 'Boston, MA', force = false) {
   return result;
 }
 
+// --- Artist 30s Audio Preview Lookup (iTunes Search API) ---
+const artistPreviewCache = new Map();
+
+async function fetchArtistPreviewTracks(rawArtist) {
+  const artist = String(rawArtist || '')
+    .replace(/\b(with|w\/|feat\.?|ft\.?|featuring|plus|special guest|presents?:?)\b.*$/i, '')
+    .replace(/\s*[-–—|:]\s*(tour|live|tribute|album release|record release|birthday|anniversary|night|session|early show|late show).*$/i, '')
+    .replace(/\([^)]*\)|\[[^\]]*\]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!artist) return { artist: '', tracks: [] };
+
+  const key = artist.toLowerCase();
+  const cached = artistPreviewCache.get(key);
+  if (cached && Date.now() - cached.ts < 30 * 60 * 1000) return cached.data;
+
+  const url = `https://itunes.apple.com/search?term=${encodeURIComponent(artist)}&entity=song&limit=10`;
+  const data = await httpsGetJson(url, 6000);
+  const results = Array.isArray(data?.results) ? data.results : [];
+  const norm = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+  const target = norm(artist);
+
+  const exact = results.filter((r) => r.previewUrl && norm(r.artistName).includes(target));
+  const pool = exact.length ? exact : results.filter((r) => r.previewUrl);
+  const seen = new Set();
+  const tracks = [];
+  for (const r of pool) {
+    const tname = String(r.trackName || '').trim();
+    if (!tname || seen.has(tname.toLowerCase())) continue;
+    seen.add(tname.toLowerCase());
+    tracks.push({
+      artist: String(r.artistName || artist).trim(),
+      title: tname,
+      album: String(r.collectionName || '').trim(),
+      artwork: String(r.artworkUrl100 || ''),
+      previewUrl: String(r.previewUrl || '')
+    });
+    if (tracks.length >= 3) break;
+  }
+
+  const out = { artist, tracks };
+  if (artistPreviewCache.size >= 100) {
+    artistPreviewCache.delete(artistPreviewCache.keys().next().value);
+  }
+  artistPreviewCache.set(key, { ts: Date.now(), data: out });
+  return out;
+}
+
 // --- Gemini AI Mood / Vibe Playlist Generator ---
 async function generateAiPlaylist({ prompt, count = 15, libraryArtists = [] }) {
   if (!GEMINI_API_KEY) {
@@ -3477,6 +3525,17 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, result);
     } catch (err) {
       return sendJson(res, 502, { queued: false, error: err.message });
+    }
+  }
+
+  // Instant 30-second audio preview lookup for "Check Out This Band"
+  if (pathname === '/api/artist-preview' && req.method === 'GET') {
+    try {
+      const artist = urlObj.searchParams.get('artist') || '';
+      const data = await fetchArtistPreviewTracks(artist);
+      return sendJson(res, 200, data);
+    } catch (err) {
+      return sendJson(res, 502, { artist: '', tracks: [], error: err.message });
     }
   }
 

@@ -146,6 +146,9 @@
           <button id="mobile-books-btn" class="icon-btn mobile-only" title="Audiobooks" aria-label="Audiobooks">
             <svg viewBox="0 0 24 24"><path d="M18 2H6c-1.1 0-2 .9-2 2v16c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2zM6 4h5v8l-2.5-1.5L6 12V4z"/></svg>
           </button>
+          <button id="mobile-local-shows-btn" class="icon-btn mobile-only" title="Local Shows This Week" aria-label="Local Shows This Week">
+            <svg viewBox="0 0 24 24"><path d="M12 2C8.13 2 5 5.13 5 9c0 5.25 7 13 7 13s7-7.75 7-13c0-3.87-3.13-7-7-7zm0 9.5c-1.38 0-2.5-1.12-2.5-2.5s1.12-2.5 2.5-2.5 2.5 1.12 2.5 2.5-1.12 2.5-2.5 2.5z"/></svg>
+          </button>
           <button id="mobile-concerts-btn" class="icon-btn mobile-only" title="Live Concerts" aria-label="Live Concerts">
             <svg viewBox="0 0 24 24"><path d="M12 3v10.55c-.59-.34-1.27-.55-2-.55-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4V7h4V3h-6zm7 8v2h3v-2h-3zm-2 4v2h5v-2h-5zm2-8v2h3V7h-3z"/></svg>
           </button>
@@ -633,6 +636,7 @@
         <input type="text" id="tour-search-input" placeholder="Search any band or artist..." autocomplete="off" />
         <button type="submit" class="btn-primary">Search</button>
       </form>
+      <div id="band-preview-bar" class="band-preview-bar hidden"></div>
       <div id="tour-modal-body" class="tour-modal-body">
         <div class="radio-dir-empty">Enter an artist to check current tour dates.</div>
       </div>

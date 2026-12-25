@@ -3984,3 +3984,54 @@ svg {
   gap: 5px;
   margin-top: 7px;
 }
+
+/* Check Out This Band preview button & inline bar */
+.band-listen-btn {
+  background: rgba(29, 185, 84, 0.18);
+  color: #86efac;
+  border: 1px solid rgba(29, 185, 84, 0.4);
+  font-size: 11px;
+  font-weight: 700;
+  padding: 5px 9px;
+  border-radius: 999px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.15s ease;
+}
+.band-listen-btn:hover:not(:disabled) {
+  background: rgba(29, 185, 84, 0.32);
+}
+.band-preview-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 8px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  background: linear-gradient(135deg, rgba(29, 185, 84, 0.16), rgba(56, 189, 248, 0.14));
+  border: 1px solid rgba(29, 185, 84, 0.4);
+}
+.band-preview-art {
+  width: 40px;
+  height: 40px;
+  border-radius: 8px;
+  object-fit: cover;
+  flex-shrink: 0;
+}
+.band-preview-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: #fff;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.band-preview-sub {
+  font-size: 11px;
+  color: var(--text-secondary);
+  margin-top: 1px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}

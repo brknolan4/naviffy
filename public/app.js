@@ -2015,9 +2015,9 @@
     const a = getCurrentPlayingArtist();
     if (a) openArtistTourDates(a);
   });
-  $('tour-modal-close')?.addEventListener('click', () => $('tour-modal')?.classList.add('hidden'));
+  $('tour-modal-close')?.addEventListener('click', () => { stopBandPreview(); $('tour-modal')?.classList.add('hidden'); });
   $('tour-modal')?.addEventListener('click', (e) => {
-    if (e.target.id === 'tour-modal') $('tour-modal').classList.add('hidden');
+    if (e.target.id === 'tour-modal') { stopBandPreview(); $('tour-modal').classList.add('hidden'); }
   });
   const LOCAL_CITY_KEY = 'naviffy_local_shows_city_v1';
   let localShowsCity = localStorage.getItem(LOCAL_CITY_KEY) || 'Boston, MA';
@@ -2134,6 +2134,7 @@
             </div>
             <div class="tour-event-cta">
               ${price}
+              <button type="button" class="band-listen-btn" data-band="${escapeHtml(ev.title)}" title="Preview band or play from your library">🎧 Listen</button>
               ${ev.url ? `<a class="tour-tickets-btn" href="${escapeHtml(ev.url)}" target="_blank" rel="noopener">Info ↗</a>` : ''}
             </div>
           </div>
@@ -2146,6 +2147,11 @@
       btn.addEventListener('click', () => {
         bostonSourceFilter = btn.getAttribute('data-bsrc') || 'all';
         renderBostonShowsContent();
+      });
+    });
+    body.querySelectorAll('.band-listen-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        checkOutLocalBand(btn.getAttribute('data-band') || '', btn);
       });
     });
   }
@@ -2192,6 +2198,121 @@
   }
 
   $('sidebar-local-shows-btn')?.addEventListener('click', openBostonShowsModal);
+  $('mobile-local-shows-btn')?.addEventListener('click', openBostonShowsModal);
+
+  // --- "Check Out This Band" Instant Preview / Library Play / Soulseek ---
+  const bandPreviewAudio = new Audio();
+  let bandPreviewCurrent = null;
+
+  function stopBandPreview() {
+    bandPreviewAudio.pause();
+    bandPreviewAudio.src = '';
+    bandPreviewCurrent = null;
+    const bar = $('band-preview-bar');
+    if (bar) {
+      bar.classList.add('hidden');
+      bar.innerHTML = '';
+    }
+  }
+
+  bandPreviewAudio.addEventListener('ended', () => {
+    const btn = $('band-preview-toggle');
+    if (btn) btn.textContent = '▶ Replay';
+  });
+
+  function extractBandNameFromShow(showTitle) {
+    return String(showTitle || '')
+      .replace(/\b(with|w\/|feat\.?|ft\.?|featuring|plus|special guest|presents?:?)\b.*$/i, '')
+      .replace(/\s*[-–—|:]\s*(tour|live|tribute|album release|record release|birthday|anniversary|night|session|early show|late show).*$/i, '')
+      .replace(/\([^)]*\)|\[[^\]]*\]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  async function checkOutLocalBand(showTitle, triggerBtn) {
+    const band = extractBandNameFromShow(showTitle);
+    if (!band) return;
+    const origLabel = triggerBtn ? triggerBtn.textContent : '🎧 Listen';
+    if (triggerBtn) {
+      triggerBtn.disabled = true;
+      triggerBtn.textContent = '…';
+    }
+    try {
+      // 1. Check Navidrome library first
+      try {
+        const sub = await api('search3', { query: band, songCount: 6, artistCount: 0, albumCount: 0 });
+        const songs = (sub?.searchResult3?.song || []).filter((s) =>
+          String(s.artist || '').toLowerCase().includes(band.toLowerCase().split(' ')[0])
+        );
+        if (songs.length) {
+          stopBandPreview();
+          playSongList(songs, 0);
+          showToast(`Playing "${songs[0].title}" by ${songs[0].artist} from your library!`);
+          return;
+        }
+      } catch {
+        // fall through to iTunes preview
+      }
+
+      // 2. Instant 30-second preview via /api/artist-preview
+      const r = await fetch(`/api/artist-preview?artist=${encodeURIComponent(band)}`, { headers: userApiHeaders() });
+      const data = await r.json();
+      const track = data?.tracks?.[0];
+      if (track && track.previewUrl) {
+        if (!audio.paused) audio.pause();
+        bandPreviewCurrent = track;
+        bandPreviewAudio.src = track.previewUrl;
+        bandPreviewAudio.play().catch(() => {});
+        const bar = $('band-preview-bar');
+        if (bar) {
+          bar.classList.remove('hidden');
+          bar.innerHTML = `
+            ${track.artwork ? `<img class="band-preview-art" src="${escapeHtml(track.artwork)}" alt="" />` : ''}
+            <div style="min-width:0;flex:1">
+              <div class="band-preview-title">🎧 30s Preview: ${escapeHtml(track.title)}</div>
+              <div class="band-preview-sub">${escapeHtml(track.artist)}${track.album ? ` • ${escapeHtml(track.album)}` : ''}</div>
+            </div>
+            <div style="display:flex;gap:6px;flex-shrink:0;align-items:center">
+              <button type="button" id="band-preview-toggle" class="btn-secondary" style="padding:5px 10px;font-size:11px">⏸ Pause</button>
+              <button type="button" id="band-preview-dl" class="slsk-auto-btn" style="padding:5px 10px;font-size:11px">⬇ Get Track</button>
+              <button type="button" id="band-preview-stop" class="icon-btn" title="Close preview" aria-label="Close">✕</button>
+            </div>
+          `;
+          $('band-preview-toggle')?.addEventListener('click', () => {
+            if (bandPreviewAudio.paused) {
+              bandPreviewAudio.play().catch(() => {});
+              $('band-preview-toggle').textContent = '⏸ Pause';
+            } else {
+              bandPreviewAudio.pause();
+              $('band-preview-toggle').textContent = '▶ Play';
+            }
+          });
+          $('band-preview-dl')?.addEventListener('click', async (e) => {
+            const b = e.currentTarget;
+            b.disabled = true;
+            b.textContent = 'Searching…';
+            await autoDownloadRadioTrack({ artist: track.artist, title: track.title, station: 'Local Shows' });
+            b.textContent = 'Queued ✓';
+            refreshSlskdBadge();
+          });
+          $('band-preview-stop')?.addEventListener('click', stopBandPreview);
+        }
+        return;
+      }
+
+      // 3. Fallback: try Soulseek search directly
+      showToast(`No 30s preview for "${band}" — opening Soulseek search`);
+      openInSoulseek(band, '');
+    } catch (err) {
+      showToast(`Preview error: ${err.message}`);
+    } finally {
+      if (triggerBtn) {
+        triggerBtn.disabled = false;
+        triggerBtn.textContent = origLabel;
+      }
+    }
+  }
+
   $('local-city-form')?.addEventListener('submit', (e) => {
     e.preventDefault();
     const val = ($('local-city-input')?.value || '').trim();
@@ -3514,6 +3635,7 @@
       vc.innerHTML = `
         <div class="greeting">${getGreeting()}</div>
         <div class="mobile-quick-hubs" id="mobile-quick-hubs">
+          <button type="button" class="mobile-hub-pill" data-mhub="local-shows">📍 ${escapeHtml(shortCityLabel(localShowsCity))} This Week</button>
           <button type="button" class="mobile-hub-pill" data-mhub="concerts">🎸 Live Concerts</button>
           <button type="button" class="mobile-hub-pill" data-mhub="audiobooks">📚 Audiobooks</button>
           <button type="button" class="mobile-hub-pill" data-mhub="driving">🚗 Driving Mode</button>
@@ -3525,7 +3647,8 @@
       vc.querySelectorAll('[data-mhub]').forEach((btn) => {
         btn.addEventListener('click', () => {
           const target = btn.dataset.mhub;
-          if (target === 'driving') openDrivingMode();
+          if (target === 'local-shows') openBostonShowsModal();
+          else if (target === 'driving') openDrivingMode();
           else navigate(target);
         });
       });
