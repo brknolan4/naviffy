@@ -2024,6 +2024,7 @@
   let tourModalMode = 'artist';
   let bostonShowsData = null;
   let bostonSourceFilter = 'all';
+  let bostonDayFilter = 'all';
   let bostonTextFilter = '';
 
   function shortCityLabel(full) {
@@ -2070,16 +2071,38 @@
   function renderBostonShowsContent() {
     const body = $('tour-modal-body');
     if (!body || !bostonShowsData) return;
-    const all = Array.isArray(bostonShowsData.events) ? bostonShowsData.events : [];
+    const allRaw = Array.isArray(bostonShowsData.events) ? bostonShowsData.events : [];
+    // Keep up to a full 7 days from today (inclusive = 8 calendar dates: today + next 7 days)
+    const uniqueDates = [...new Set(allRaw.map((e) => e.date).filter(Boolean))].sort().slice(0, 8);
+    const weekSet = new Set(uniqueDates);
+    const all = allRaw.filter((e) => weekSet.has(e.date));
     const q = bostonTextFilter.trim().toLowerCase();
     const filtered = all.filter((e) => {
       if (bostonSourceFilter !== 'all' && e.source !== bostonSourceFilter) return false;
+      if (bostonDayFilter !== 'all' && e.date !== bostonDayFilter) return false;
       if (q) {
         const hay = `${e.title} ${e.venue} ${e.city} ${e.genre}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
+
+    const formatDayChip = (iso) => {
+      const [y, m, d] = iso.split('-').map(Number);
+      const dt = new Date(y, (m || 1) - 1, d || 1);
+      const wd = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][dt.getDay()] || '';
+      const mon = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][(m || 1) - 1] || '';
+      return `${wd} ${mon} ${d}`;
+    };
+    const dayBar = uniqueDates.length > 1
+      ? `<div class="tour-day-pills">
+          <button type="button" class="tour-filter-btn ${bostonDayFilter === 'all' ? 'active' : ''}" data-bday="all">All 7 Days (${all.length})</button>
+          ${uniqueDates.map((dt) => {
+            const cnt = all.filter((e) => e.date === dt).length;
+            return `<button type="button" class="tour-filter-btn ${bostonDayFilter === dt ? 'active' : ''}" data-bday="${dt}">${formatDayChip(dt)} (${cnt})</button>`;
+          }).join('')}
+        </div>`
+      : '';
 
     const c = bostonShowsData.counts || {};
     const filterBar = bostonShowsData.isBoston
@@ -2112,9 +2135,9 @@
       `;
 
     if (!filtered.length) {
-      body.innerHTML = filterBar + '<div class="radio-dir-empty">No matching shows found for that filter.</div>' + extLinks;
+      body.innerHTML = filterBar + dayBar + '<div class="radio-dir-empty">No matching shows found for that filter.</div>' + extLinks;
     } else {
-      const rows = filtered.slice(0, 80).map((ev) => {
+      const rows = filtered.map((ev) => {
         const dt = formatTourDateBadge(ev.date);
         const srcBadge = ev.source === 'bostonshows'
           ? '<span class="boston-src-badge local">Local Club</span>'
@@ -2140,12 +2163,18 @@
           </div>
         `;
       }).join('');
-      body.innerHTML = filterBar + `<div class="tour-events-list">${rows}</div>` + extLinks;
+      body.innerHTML = filterBar + dayBar + `<div class="tour-events-list">${rows}</div>` + extLinks;
     }
 
     body.querySelectorAll('[data-bsrc]').forEach((btn) => {
       btn.addEventListener('click', () => {
         bostonSourceFilter = btn.getAttribute('data-bsrc') || 'all';
+        renderBostonShowsContent();
+      });
+    });
+    body.querySelectorAll('[data-bday]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        bostonDayFilter = btn.getAttribute('data-bday') || 'all';
         renderBostonShowsContent();
       });
     });
@@ -2161,6 +2190,7 @@
     localShowsCity = clean;
     localStorage.setItem(LOCAL_CITY_KEY, clean);
     bostonSourceFilter = 'all';
+    bostonDayFilter = 'all';
     syncLocalCityLabels();
     setTourModalMode('boston');
     if ($('tour-modal-body')) {

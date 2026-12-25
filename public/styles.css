@@ -4035,3 +4035,14 @@ svg {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+
+.tour-day-pills {
+  display: flex;
+  gap: 5px;
+  overflow-x: auto;
+  padding-bottom: 4px;
+  scrollbar-width: thin;
+}
+.tour-day-pills .tour-filter-btn {
+  flex-shrink: 0;
+}
