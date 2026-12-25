@@ -4046,3 +4046,58 @@ svg {
 .tour-day-pills .tour-filter-btn {
   flex-shrink: 0;
 }
+
+/* Dedicated Soulseek Search Bar in Search View */
+.search-mode-tabs {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+.search-mode-btn {
+  padding: 8px 14px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text-secondary);
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+.search-mode-btn.active {
+  background: rgba(29, 185, 84, 0.22);
+  border-color: rgba(29, 185, 84, 0.55);
+  color: #86efac;
+}
+.slsk-page-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin-bottom: 10px;
+}
+.slsk-page-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.slsk-page-status {
+  font-size: 12px;
+  color: var(--text-secondary);
+  margin-bottom: 10px;
+  min-height: 16px;
+}
+.slsk-search-cta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 10px 14px;
+  margin-bottom: 16px;
+  border-radius: 10px;
+  background: rgba(29, 185, 84, 0.09);
+  border: 1px solid rgba(29, 185, 84, 0.28);
+  font-size: 13px;
+  color: var(--text-secondary);
+}

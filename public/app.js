@@ -723,7 +723,7 @@
     $('main-content').scrollTop = 0;
 
     if (view === 'home') renderHome();
-    else if (view === 'search') renderSearch();
+    else if (view === 'search') renderSearch(params);
     else if (view === 'radio') renderRadio();
     else if (view === 'library') renderLibrary();
     else if (view === 'album') renderAlbum(params.id);
@@ -5448,28 +5448,257 @@
     });
   }
 
-  function renderSearch() {
+  let searchMode = 'library';
+  let slskTabPollTimer = null;
+
+  function renderSearch(params = {}) {
+    if (params?.mode === 'soulseek') searchMode = 'soulseek';
+    else if (params?.mode === 'library') searchMode = 'library';
+    if (slskTabPollTimer) { clearInterval(slskTabPollTimer); slskTabPollTimer = null; }
+
     $('topbar-title').textContent = 'Search';
     const vc = $('view-container');
     vc.innerHTML = `
-      <div class="search-bar-wrap">
-        <svg viewBox="0 0 24 24"><path d="M15.5 14h-.79l-.28-.27A6.471 6.471 0 0016 9.5 6.5 6.5 0 109.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></svg>
-        <input id="search-input" class="search-input" type="search" placeholder="Artists, albums, songs, or radio..." autofocus />
+      <div class="search-mode-tabs">
+        <button type="button" id="search-tab-lib" class="search-mode-btn ${searchMode === 'library' ? 'active' : ''}">🎵 My Library</button>
+        <button type="button" id="search-tab-slsk" class="search-mode-btn ${searchMode === 'soulseek' ? 'active' : ''}">⬇️ Search Soulseek (slskd)</button>
       </div>
-      <div id="search-results">
-        <div class="empty-state"><h3>Search your music &amp; radio</h3><p>Start typing to find anything on your Navidrome server.</p></div>
+      <div id="search-lib-pane" class="${searchMode === 'library' ? '' : 'hidden'}">
+        <div class="search-bar-wrap">
+          <svg viewBox="0 0 24 24"><path d="M15.5 14h-.79l-.28-.27A6.471 6.471 0 0016 9.5 6.5 6.5 0 109.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></svg>
+          <input id="search-input" class="search-input" type="search" placeholder="Artists, albums, songs, or radio in your library..." ${searchMode === 'library' ? 'autofocus' : ''} />
+        </div>
+        <div id="search-results">
+          <div class="empty-state"><h3>Search your music &amp; radio</h3><p>Start typing to find anything on your Navidrome server.</p></div>
+        </div>
+      </div>
+      <div id="search-slsk-pane" class="${searchMode === 'soulseek' ? '' : 'hidden'}">
+        <form id="slsk-page-form" class="slsk-page-bar">
+          <div class="search-bar-wrap" style="margin-bottom:0;flex:1">
+            <svg viewBox="0 0 24 24"><path d="M15.5 14h-.79l-.28-.27A6.471 6.471 0 0016 9.5 6.5 6.5 0 109.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></svg>
+            <input id="slsk-page-input" class="search-input" type="search" placeholder="Search Soulseek (e.g. Fleetwood Mac Dreams, Radiohead In Rainbows)..." ${searchMode === 'soulseek' ? 'autofocus' : ''} />
+          </div>
+          <div class="slsk-page-actions">
+            <button type="submit" id="slsk-page-search-btn" class="btn-primary">Search Peers</button>
+            <button type="button" id="slsk-page-auto-song" class="slsk-auto-btn" title="Auto-pick &amp; download best matching song">⚡ Auto Song</button>
+            <button type="button" id="slsk-page-auto-album" class="slsk-album-btn" title="Auto-pick &amp; download full album folder">💿 Auto Album</button>
+          </div>
+        </form>
+        <div id="slsk-page-status" class="slsk-page-status"></div>
+        <div id="slsk-page-results">
+          <div class="empty-state"><h3>Search Soulseek (slskd)</h3><p>Type an artist, song, or album to browse open-queue FLAC/MP3 peers—or use <strong>⚡ Auto Song</strong> / <strong>💿 Auto Album</strong> for 1-click download into Navidrome.</p></div>
+        </div>
       </div>
     `;
+
+    const switchMode = (m, prefillQuery = '') => {
+      searchMode = m;
+      if (slskTabPollTimer) { clearInterval(slskTabPollTimer); slskTabPollTimer = null; }
+      $('search-tab-lib')?.classList.toggle('active', m === 'library');
+      $('search-tab-slsk')?.classList.toggle('active', m === 'soulseek');
+      $('search-lib-pane')?.classList.toggle('hidden', m !== 'library');
+      $('search-slsk-pane')?.classList.toggle('hidden', m !== 'soulseek');
+      if (m === 'soulseek') {
+        const inp = $('slsk-page-input');
+        if (inp) {
+          if (prefillQuery) inp.value = prefillQuery;
+          inp.focus();
+          if (prefillQuery) runSlskPageSearch(prefillQuery);
+        }
+      } else {
+        $('search-input')?.focus();
+      }
+    };
+
+    $('search-tab-lib')?.addEventListener('click', () => switchMode('library'));
+    $('search-tab-slsk')?.addEventListener('click', () => switchMode('soulseek', ($('search-input')?.value || '').trim()));
 
     let debounce;
     $('search-input').addEventListener('input', (e) => {
       clearTimeout(debounce);
       const q = e.target.value.trim();
-      debounce = setTimeout(() => runSearch(q), 250);
+      debounce = setTimeout(() => runSearch(q, switchMode), 250);
     });
+
+    $('slsk-page-form')?.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const q = ($('slsk-page-input')?.value || '').trim();
+      if (q) runSlskPageSearch(q);
+    });
+
+    $('slsk-page-auto-song')?.addEventListener('click', async () => {
+      const q = ($('slsk-page-input')?.value || '').trim();
+      if (!q) { showToast('Type an artist and song first'); return; }
+      const btn = $('slsk-page-auto-song');
+      btn.disabled = true;
+      btn.textContent = 'Searching…';
+      $('slsk-page-status').textContent = `Auto-searching Soulseek for best match of "${q}"…`;
+      try {
+        const r = await fetch('/api/slskd-auto-download', {
+          method: 'POST',
+          headers: userApiHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ query: q, title: q, slskdUrl: getEffectiveSlskdUrl() })
+        });
+        const res = await r.json();
+        if (res.queued && res.file) {
+          showToast(`Downloading ${res.file.shortName} — check Downloads drawer!`);
+          $('slsk-page-status').textContent = `Queued: ${res.file.shortName} (${res.file.ext}) from ${res.file.username}`;
+          refreshSlskdBadge();
+          setTimeout(() => api('startScan').catch(() => {}), 20000);
+        } else {
+          const msg = res.reason || res.error || 'No auto-match found';
+          showToast(msg);
+          $('slsk-page-status').textContent = msg;
+        }
+      } catch (err) {
+        showToast(`Soulseek error: ${err.message}`);
+        $('slsk-page-status').textContent = `Error: ${err.message}`;
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '⚡ Auto Song';
+      }
+    });
+
+    $('slsk-page-auto-album')?.addEventListener('click', async () => {
+      const q = ($('slsk-page-input')?.value || '').trim();
+      if (!q) { showToast('Type an artist and album first'); return; }
+      const btn = $('slsk-page-auto-album');
+      btn.disabled = true;
+      btn.textContent = 'Finding…';
+      $('slsk-page-status').textContent = `Searching Soulseek for full album "${q}"…`;
+      try {
+        const r = await fetch('/api/slskd-auto-album', {
+          method: 'POST',
+          headers: userApiHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ artist: q, album: q, slskdUrl: getEffectiveSlskdUrl() })
+        });
+        const res = await r.json();
+        if (res.queued) {
+          showToast(`Queued "${res.album}" (${res.trackCount} ${res.format || ''} tracks)!`);
+          $('slsk-page-status').textContent = `Queued full album "${res.album}" (${res.trackCount} tracks from ${res.username})`;
+          refreshSlskdBadge();
+          setTimeout(() => api('startScan').catch(() => {}), 25000);
+        } else {
+          const msg = res.reason || res.error || 'No complete album folder found';
+          showToast(msg);
+          $('slsk-page-status').textContent = msg;
+        }
+      } catch (err) {
+        showToast(`Album error: ${err.message}`);
+        $('slsk-page-status').textContent = `Error: ${err.message}`;
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '💿 Auto Album';
+      }
+    });
+
+    if (params?.query) {
+      if (searchMode === 'soulseek') {
+        $('slsk-page-input').value = params.query;
+        runSlskPageSearch(params.query);
+      } else {
+        $('search-input').value = params.query;
+        runSearch(params.query, switchMode);
+      }
+    }
   }
 
-  async function runSearch(query) {
+  async function runSlskPageSearch(query) {
+    if (slskTabPollTimer) { clearInterval(slskTabPollTimer); slskTabPollTimer = null; }
+    const out = $('slsk-page-results');
+    const stEl = $('slsk-page-status');
+    const base = getEffectiveSlskdUrl();
+    if (!out) return;
+    if (stEl) stEl.textContent = `Querying Soulseek peers for "${query}"…`;
+    out.innerHTML = '<div class="radio-dir-empty">Searching open-queue Soulseek peers (takes ~4–10 seconds)…</div>';
+
+    try {
+      const res = await fetch('/api/slskd-search', {
+        method: 'POST',
+        headers: userApiHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ query, slskdUrl: base })
+      });
+      const data = await res.json();
+      if (!res.ok || !data.started || !data.id) {
+        throw new Error(data.error || 'Could not start Soulseek search');
+      }
+      const searchId = data.id;
+      let polls = 0;
+      const pollOnce = async () => {
+        polls += 1;
+        if (state.view !== 'search' || searchMode !== 'soulseek') {
+          clearInterval(slskTabPollTimer);
+          slskTabPollTimer = null;
+          return;
+        }
+        try {
+          const r = await fetch(`/api/slskd-search/${encodeURIComponent(searchId)}/responses?slskdUrl=${encodeURIComponent(base)}`, { headers: userApiHeaders() });
+          const d = await r.json();
+          const list = d.results || [];
+          const total = Number(d.totalFound || 0);
+          if (list.length) {
+            if (stEl) stEl.textContent = `Showing ${list.length} open-queue matches (${total} total files found)`;
+            out.innerHTML = '';
+            list.forEach((item) => {
+              const mb = item.size ? `${(item.size / (1024 * 1024)).toFixed(1)} MB` : '';
+              const br = item.bitRate ? `${item.bitRate}k` : '';
+              const row = document.createElement('div');
+              row.className = 'radio-dir-item';
+              row.innerHTML = `
+                <div class="radio-dir-info">
+                  <div class="radio-dir-name">${escapeHtml(item.shortName)}</div>
+                  <div class="radio-dir-meta">${escapeHtml([item.ext, br, mb, 'Open Slot', item.username].filter(Boolean).join(' • '))}</div>
+                </div>
+                <button type="button" class="slsk-auto-btn">⬇ Download</button>
+              `;
+              const btn = row.querySelector('button');
+              btn.addEventListener('click', async () => {
+                btn.disabled = true;
+                btn.textContent = 'Queuing…';
+                try {
+                  const dr = await fetch('/api/slskd-download', {
+                    method: 'POST',
+                    headers: userApiHeaders({ 'Content-Type': 'application/json' }),
+                    body: JSON.stringify({ slskdUrl: base, username: item.username, filename: item.filename, size: item.size })
+                  });
+                  const dres = await dr.json();
+                  if (!dr.ok || !dres.queued) throw new Error(dres.error || 'Download failed');
+                  state.stats.soulseekDownloads += 1;
+                  saveStats();
+                  btn.textContent = 'Downloading ✓';
+                  btn.classList.add('is-done');
+                  showToast(`Downloading ${item.shortName} — auto-organizes into Navidrome!`);
+                  refreshSlskdBadge();
+                  setTimeout(() => api('startScan').catch(() => {}), 20000);
+                } catch (err) {
+                  btn.disabled = false;
+                  btn.textContent = '⬇ Download';
+                  showToast(`Download error: ${err.message}`);
+                }
+              });
+              out.appendChild(row);
+            });
+          } else if (polls >= 7) {
+            if (stEl) stEl.textContent = total ? `${total} files matched, but none have an open queue right now.` : `No Soulseek results for "${query}".`;
+            out.innerHTML = `<div class="radio-dir-empty">${escapeHtml(stEl.textContent)}</div>`;
+          }
+        } catch {
+          // ignore transient poll error
+        }
+        if (polls >= 8) {
+          clearInterval(slskTabPollTimer);
+          slskTabPollTimer = null;
+        }
+      };
+      slskTabPollTimer = setInterval(pollOnce, 2200);
+      setTimeout(pollOnce, 1800);
+    } catch (err) {
+      if (stEl) stEl.textContent = `Search failed: ${err.message}`;
+      out.innerHTML = `<div class="radio-dir-empty">Soulseek error: ${escapeHtml(err.message)}</div>`;
+    }
+  }
+
+  async function runSearch(query, switchMode) {
     const out = $('search-results');
     if (!query) {
       out.innerHTML = `<div class="empty-state"><h3>Search your music &amp; radio</h3></div>`;
@@ -5488,10 +5717,24 @@
 
       out.innerHTML = '';
 
+      const slskBanner = document.createElement('div');
+      slskBanner.className = 'slsk-search-cta';
+      slskBanner.innerHTML = `
+        <span>Looking for something not in your library?</span>
+        <button type="button" class="slsk-auto-btn">⬇️ Search Soulseek for "${escapeHtml(query)}"</button>
+      `;
+      slskBanner.querySelector('button').addEventListener('click', () => {
+        if (typeof switchMode === 'function') switchMode('soulseek', query);
+        else navigate('search', { mode: 'soulseek', query });
+      });
+
       if (!songs.length && !albums.length && !artists.length && !matchingRadios.length) {
-        out.innerHTML = `<div class="empty-state"><h3>No results for "${escapeHtml(query)}"</h3></div>`;
+        out.innerHTML = `<div class="empty-state"><h3>No library results for "${escapeHtml(query)}"</h3></div>`;
+        out.appendChild(slskBanner);
         return;
       }
+
+      out.appendChild(slskBanner);
 
       if (matchingRadios.length) {
         const sec = document.createElement('section');
