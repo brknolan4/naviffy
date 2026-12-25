@@ -20,7 +20,10 @@ Stream your personal music library, live internet radio, commercial-free station
 | Source / Feature | What You Get |
 | --- | --- |
 | **🎵 Navidrome Music** | Full library (Albums, Artists, Playlists, Favorites, Search, Stats), synced lyrics (`lrclib.net`), drag-to-reorder Play Queue, and 1-click **Save Queue as Playlist**. |
-| **📻 Live Radio Hub** | Search thousands of stations (Radio Browser), pin favorites, check station health in 1 click, **rewind live radio (`-15s` / `● Go Live`)**, **1-tap Song ID**, and **Soulseek (`slskd`)** quick downloads. |
+| **📻 Live Radio Hub** | Search thousands of stations (Radio Browser), pin favorites, check station health in 1 click, cross-device synced **Recently Heard on Radio**, **"In Library"** duplicate detection, and 1-click **Soulseek** track & **💿 Full Album** downloads. |
+| **⬇️ Soulseek Auto-Engine** | 1-click best-match track & full-album downloads via `slskd` (open-queue FLAC/320k scoring), automatic duplicate prevention, zero-dependency FLAC/ID3 `Artist/Album/` auto-organizer, instant Navidrome library scan (`▶ Play in Library`), and a live top-bar **Downloads Drawer** with Cancel & next-peer Retry. |
+| **✨ AI Mix Generator** | Type any mood or vibe (e.g. *"chill 70s Sunday morning"*) — powered by **Gemini**, blends your Navidrome library with discovery picks, saves straight to Navidrome playlists, and offers 1-click Soulseek downloads for missing gems. |
+| **🎫 Tour Dates & Local Shows** | Look up upcoming tour dates, cities, venues, and ticket links for any playing or recent artist via **SeatGeek**, plus a **📍 Local Shows This Week** sidebar view for any city or ZIP code (with **BostonShows.org** local clubs built in for Greater Boston). |
 | **🌴 Ad-Free Curated Radio** | Built-in **Radio Paradise** (320k AAC & Lossless FLAC) and **SomaFM** (30+ commercial-free channels)—ready to play or save out of the box. |
 | **🎸 Live Concerts** | Stream **250,000+ free live shows** from the Internet Archive Live Music Archive (`archive.org`), searchable by artist, venue, or year. |
 | **🎙️ Podcasts** | Search millions of shows (iTunes or RSS), import/export OPML, adjust speed (`1.0x–2.0x`), skip `-15s/+30s`, and sync progress across devices. |
@@ -147,6 +150,10 @@ Everything below is **100% optional** and can be added to your `.env` file (or c
 | `ABS_URL` | *(empty)* | Your **Audiobookshelf** server URL (e.g. `http://192.168.1.50:13378`). |
 | `ABS_TOKEN` | *(empty)* | Your **Audiobookshelf** API token (*ABS → Settings → Users*). |
 | `AUDD_API_TOKEN` | *(empty)* | Free **AudD** token (`dashboard.audd.io`) for 1-tap **ID Song** audio fingerprinting on live radio. |
+| `SLSKD_USERNAME` / `SLSKD_PASSWORD` | *(empty)* | Username & password for `slskd` session auth (alternative to `SLSKD_API_KEY`). |
+| `MUSIC_DIR` | `/music` | Mounted music library path (e.g. `/mnt/media/music:/music`) for automatic `Artist/Album/` organization and duplicate prevention. |
+| `GEMINI_API_KEY` | *(empty)* | Free Google AI Studio key for the **AI Mix** mood/vibe playlist generator (`gemini-flash-lite-latest`). |
+| `SEATGEEK_CLIENT_ID` | *(empty)* | Free SeatGeek Client ID (`seatgeek.com/account/develop`) for live **🎫 Tour** dates and multi-city **📍 Local Shows**. |
 | `ALLOW_PRIVATE_PROXY` | `false` | Set to `true` only if you stream radio/RSS feeds from private LAN IPs (Navidrome, `slskd`, and Audiobookshelf always work on LAN). |
 
 ---
