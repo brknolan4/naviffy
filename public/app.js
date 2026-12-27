@@ -731,6 +731,7 @@
     else if (view === 'playlist') renderPlaylist(params.id);
     else if (view === 'queue') renderQueue();
     else if (view === 'settings') renderSettings();
+    else if (view === 'guide') renderGuide();
     else if (view === 'stats') renderStats();
     else if (view === 'podcasts') renderPodcasts();
     else if (view === 'podcast') renderPodcastShow(params.id);
@@ -3671,6 +3672,7 @@
           <button type="button" class="mobile-hub-pill" data-mhub="driving">🚗 Driving Mode</button>
           <button type="button" class="mobile-hub-pill" data-mhub="queue">☰ Queue</button>
           <button type="button" class="mobile-hub-pill" data-mhub="stats">📊 Stats</button>
+          <button type="button" class="mobile-hub-pill" data-mhub="guide">📖 Quick Start</button>
         </div>
       `;
 
@@ -5445,6 +5447,113 @@
     $('settings-clear-hist').addEventListener('click', () => {
       clearRadioHistory();
       renderSettings();
+    });
+  }
+
+  function renderGuide() {
+    $('topbar-title').textContent = 'Quick Start Guide';
+    const vc = $('view-container');
+    vc.innerHTML = `
+      <div class="guide-hero">
+        <div>
+          <h1>Welcome to Naviffy 🎧</h1>
+          <p>Your all-in-one music library, live radio, Soulseek downloader, AI playlist builder, podcasts, audiobooks, and local concert guide—in one app.</p>
+          <div class="guide-tip-pill">📱 <strong>Install as an App:</strong> On iPhone Safari tap <strong>Share → Add to Home Screen</strong> · On Android/Desktop tap <strong>Install App</strong></div>
+        </div>
+      </div>
+
+      <div class="guide-grid">
+        <div class="guide-card">
+          <div class="guide-card-icon">🎵</div>
+          <h3>1. Music Library &amp; Player</h3>
+          <ul>
+            <li>Browse <strong>Home</strong>, <strong>Your Library</strong> (Albums, Artists, Songs, Favorites), and <strong>Playlists</strong>.</li>
+            <li>Click the bottom player bar (or tap on mobile) to open the full <strong>Now Playing</strong> screen with synced <strong>Lyrics</strong>, <strong>Play Queue</strong>, and a <strong>5-Band Equalizer</strong>.</li>
+            <li>Save any song, podcast, or audiobook for flights with <strong>Save Offline</strong>.</li>
+          </ul>
+          <button type="button" class="btn-secondary guide-cta" data-guide-go="library">Open Library →</button>
+        </div>
+
+        <div class="guide-card">
+          <div class="guide-card-icon">📻</div>
+          <h3>2. Live Radio &amp; Recently Heard</h3>
+          <ul>
+            <li>Stream ad-free <strong>Radio Paradise (FLAC)</strong>, <strong>SomaFM</strong>, or search thousands of stations worldwide and pin your favorites.</li>
+            <li>Every song you hear is saved to <strong>Recently Heard on Radio</strong> (synced across your devices).</li>
+            <li>Click any track in Recently Heard to <strong>▶ Play in Library</strong> if we own it, or <strong>⬇ Auto-Download</strong> it (or its <strong>💿 Full Album</strong>) via Soulseek.</li>
+          </ul>
+          <button type="button" class="btn-secondary guide-cta" data-guide-go="radio">Open Radio →</button>
+        </div>
+
+        <div class="guide-card">
+          <div class="guide-card-icon">⬇️</div>
+          <h3>3. Search &amp; Download Music (Soulseek)</h3>
+          <ul>
+            <li>Go to <strong>Search → ⬇️ Search Soulseek (slskd)</strong> to search any artist, song, or album.</li>
+            <li>Use <strong>Search Peers</strong> to pick a specific FLAC/MP3, or click <strong>⚡ Auto Song</strong> / <strong>💿 Auto Album</strong> for 1-click download.</li>
+            <li>Watch live progress in the top-bar <strong>Downloads Drawer (↓)</strong>—downloads automatically skip duplicates, organize into <code>Artist/Album/</code>, and sync into Navidrome!</li>
+          </ul>
+          <button type="button" class="btn-secondary guide-cta" data-guide-go="slsk">Search Soulseek →</button>
+        </div>
+
+        <div class="guide-card">
+          <div class="guide-card-icon">✨</div>
+          <h3>4. AI Mix Playlist Generator</h3>
+          <ul>
+            <li>Click <strong>✨ AI Mix</strong> in the top bar and type any mood (e.g. <em>"chill 70s Sunday morning"</em> or <em>"upbeat 90s road trip"</em>), or tap a preset chip.</li>
+            <li>Blends tracks already in the library with fresh discovery picks.</li>
+            <li>Click <strong>▶ Play Available</strong>, <strong>+ Save Playlist</strong> to Navidrome, or <strong>⬇ Download Missing</strong> via Soulseek.</li>
+          </ul>
+          <button type="button" class="btn-secondary guide-cta" data-guide-go="aimix">Try AI Mix →</button>
+        </div>
+
+        <div class="guide-card">
+          <div class="guide-card-icon">🎫</div>
+          <h3>5. Tour Dates &amp; Local Shows</h3>
+          <ul>
+            <li>Click <strong>🎫 Tour</strong> on any playing song, Recently Heard track, or AI Mix row to see upcoming tour dates, cities, venues, and tickets (New England shows are highlighted with <strong>📍 Near You</strong>).</li>
+            <li>Open <strong>📍 ${escapeHtml(shortCityLabel(localShowsCity))} This Week</strong> in the sidebar (or switch to <strong>any city or ZIP</strong>) for a full 7 days of local clubs &amp; concerts.</li>
+            <li>Tap <strong>🎧 Listen</strong> on any band to hear an instant 30-second preview before buying tickets!</li>
+          </ul>
+          <button type="button" class="btn-secondary guide-cta" data-guide-go="local">See Local Shows →</button>
+        </div>
+
+        <div class="guide-card">
+          <div class="guide-card-icon">🎸</div>
+          <h3>6. Live Concerts, Podcasts &amp; Audiobooks</h3>
+          <ul>
+            <li><strong>Live Concerts:</strong> Stream 250,000+ free live show recordings from Internet Archive (Grateful Dead, Phish, Billy Strings, etc.).</li>
+            <li><strong>Podcasts:</strong> Search millions of shows, adjust speed (<code>1x–2x</code>), and sync progress across devices.</li>
+            <li><strong>Audiobooks:</strong> Stream from Audiobookshelf or free LibriVox classics.</li>
+          </ul>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            <button type="button" class="btn-secondary guide-cta" data-guide-go="concerts">Concerts</button>
+            <button type="button" class="btn-secondary guide-cta" data-guide-go="podcasts">Podcasts</button>
+            <button type="button" class="btn-secondary guide-cta" data-guide-go="audiobooks">Audiobooks</button>
+          </div>
+        </div>
+
+        <div class="guide-card">
+          <div class="guide-card-icon">🚗</div>
+          <h3>7. Driving Mode &amp; Keyboard Shortcuts</h3>
+          <ul>
+            <li>Tap the <strong>Car icon</strong> in the top bar for high-contrast big-button <strong>Driving Mode</strong> (keeps your screen awake).</li>
+            <li>On desktop, press <strong><code>⌘K</code></strong> (or <strong><code>/</code></strong>) for Quick Jump, <strong><code>Space</code></strong> for Play/Pause, <strong><code>L</code></strong> for Lyrics, <strong><code>Q</code></strong> for Queue, <strong><code>E</code></strong> for Equalizer, and <strong><code>?</code></strong> for all shortcuts.</li>
+          </ul>
+          <button type="button" class="btn-secondary guide-cta" data-guide-go="driving">Try Driving Mode →</button>
+        </div>
+      </div>
+    `;
+
+    vc.querySelectorAll('[data-guide-go]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const dest = btn.getAttribute('data-guide-go');
+        if (dest === 'slsk') navigate('search', { mode: 'soulseek' });
+        else if (dest === 'aimix') openAiPlaylistModal();
+        else if (dest === 'local') openBostonShowsModal();
+        else if (dest === 'driving') openDrivingMode();
+        else navigate(dest);
+      });
     });
   }
 
