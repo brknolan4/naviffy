@@ -1924,6 +1924,8 @@ async function fetchArtistTourDates(rawArtist) {
       state,
       country: String(v.country || ''),
       displayLocation: String(v.display_location || [v.city, state].filter(Boolean).join(', ')),
+      lat: v.location?.lat != null ? Number(v.location.lat) : null,
+      lon: v.location?.lon != null ? Number(v.location.lon) : null,
       url: String(e.url || performer.url || ''),
       lowestPrice: e.stats?.lowest_price ? Number(e.stats.lowest_price) : null,
       isNearBoston
@@ -2095,6 +2097,79 @@ async function getBostonAreaShows(force = false) {
   };
   bostonShowsCache = { ts: Date.now(), data: result };
   return result;
+}
+
+// --- Library Artist Tour Radar (My Artists Coming Near Your City) ---
+function haversineMiles(lat1, lon1, lat2, lon2) {
+  if ([lat1, lon1, lat2, lon2].some((v) => v == null || Number.isNaN(Number(v)))) return null;
+  const toRad = (d) => (d * Math.PI) / 180;
+  const R = 3958.8;
+  const dLat = toRad(lat2 - lat1);
+  const dLon = toRad(lon2 - lon1);
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) * Math.sin(dLon / 2);
+  return Math.round(R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a)));
+}
+
+async function scanTourRadarForArtists({ artists = [], city = 'Boston, MA', rangeMi = 100 }) {
+  if (!SEATGEEK_CLIENT_ID) {
+    return { configured: false, city, rangeMi, scannedCount: 0, nearby: [], anywhere: [] };
+  }
+  const geo = await geocodeCity(city);
+  const cleanArtists = [];
+  const seen = new Set();
+  for (const raw of Array.isArray(artists) ? artists : []) {
+    const a = String(raw || '').trim();
+    const low = a.toLowerCase();
+    if (!a || low === 'various artists' || low === 'various' || low === 'unknown artist' || seen.has(low)) continue;
+    seen.add(low);
+    cleanArtists.push(a);
+    if (cleanArtists.length >= 45) break;
+  }
+
+  const nearby = [];
+  const anywhere = [];
+  const batchSize = 5;
+  for (let i = 0; i < cleanArtists.length; i += batchSize) {
+    const batch = cleanArtists.slice(i, i + batchSize);
+    const results = await Promise.all(
+      batch.map((artist) => fetchArtistTourDates(artist).catch(() => null))
+    );
+    for (const data of results) {
+      if (!data || !Array.isArray(data.events) || !data.events.length) continue;
+      // Pick up to 2 earliest anywhere shows per artist so the "Anywhere" tab stays balanced
+      let addedAny = 0;
+      for (const ev of data.events) {
+        const dist = haversineMiles(geo.lat, geo.lon, ev.lat, ev.lon);
+        const enriched = {
+          ...ev,
+          artist: data.matchedName || data.artist,
+          artistImage: data.image || '',
+          distanceMi: dist
+        };
+        if (dist != null && dist <= Number(rangeMi || 100)) {
+          nearby.push(enriched);
+        }
+        if (addedAny < 2) {
+          anywhere.push(enriched);
+          addedAny += 1;
+        }
+      }
+    }
+  }
+
+  nearby.sort((a, b) => a.date.localeCompare(b.date) || (a.distanceMi ?? 9999) - (b.distanceMi ?? 9999));
+  anywhere.sort((a, b) => a.date.localeCompare(b.date));
+
+  return {
+    configured: true,
+    city: geo.label,
+    rangeMi: Number(rangeMi || 100),
+    scannedCount: cleanArtists.length,
+    nearby: nearby.slice(0, 80),
+    anywhere: anywhere.slice(0, 80)
+  };
 }
 
 // --- Multi-City Local Shows (Geocoding + SeatGeek + BostonShows.org for Greater Boston) ---
@@ -3559,6 +3634,21 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, data);
     } catch (err) {
       return sendJson(res, 502, { events: [], error: err.message });
+    }
+  }
+
+  // Tour Radar: scan user's Navidrome artists for upcoming shows near selected city
+  if (pathname === '/api/tour-radar' && req.method === 'POST') {
+    try {
+      const body = await readJsonBody(req);
+      const data = await scanTourRadarForArtists({
+        artists: body.artists,
+        city: body.city || 'Boston, MA',
+        rangeMi: body.rangeMi || 100
+      });
+      return sendJson(res, 200, data);
+    } catch (err) {
+      return sendJson(res, 502, { configured: Boolean(SEATGEEK_CLIENT_ID), nearby: [], anywhere: [], error: err.message });
     }
   }
 

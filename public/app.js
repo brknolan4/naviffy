@@ -2045,7 +2045,9 @@
     tourModalMode = mode;
     $('tour-tab-artist')?.classList.toggle('active', mode === 'artist');
     $('tour-tab-boston')?.classList.toggle('active', mode === 'boston');
-    $('local-city-bar')?.classList.toggle('hidden', mode !== 'boston');
+    $('tour-tab-radar')?.classList.toggle('active', mode === 'radar');
+    $('local-city-bar')?.classList.toggle('hidden', mode !== 'boston' && mode !== 'radar');
+    $('tour-search-form')?.classList.toggle('hidden', mode === 'radar');
     const inp = $('tour-search-input');
     const submitBtn = $('tour-search-form')?.querySelector('button[type="submit"]');
     if (mode === 'boston') {
@@ -2347,12 +2349,16 @@
   $('local-city-form')?.addEventListener('submit', (e) => {
     e.preventDefault();
     const val = ($('local-city-input')?.value || '').trim();
-    if (val) loadLocalShowsForCity(val);
+    if (!val) return;
+    if (tourModalMode === 'radar') { tourRadarData = null; openTourRadarModal(val); }
+    else loadLocalShowsForCity(val);
   });
   document.querySelectorAll('.city-chip').forEach((chip) => {
     chip.addEventListener('click', () => {
       const c = chip.getAttribute('data-city');
-      if (c) loadLocalShowsForCity(c);
+      if (!c) return;
+      if (tourModalMode === 'radar') { tourRadarData = null; openTourRadarModal(c); }
+      else loadLocalShowsForCity(c);
     });
   });
 
@@ -2363,6 +2369,236 @@
     else if ($('tour-modal-body')) $('tour-modal-body').innerHTML = '<div class="radio-dir-empty">Search any artist above to see their upcoming tour dates.</div>';
   });
   $('tour-tab-boston')?.addEventListener('click', openBostonShowsModal);
+  let tourRadarData = null;
+  let tourRadarScope = 'nearby';
+
+  function renderTourRadarContent() {
+    const body = $('tour-modal-body');
+    if (!body || !tourRadarData) return;
+    const nearby = Array.isArray(tourRadarData.nearby) ? tourRadarData.nearby : [];
+    const anywhere = Array.isArray(tourRadarData.anywhere) ? tourRadarData.anywhere : [];
+    const list = tourRadarScope === 'nearby' ? nearby : anywhere;
+
+    const bar = `
+      <div class="tour-filter-pills" style="flex-wrap:wrap;align-items:center;justify-content:space-between">
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <button type="button" class="tour-filter-btn ${tourRadarScope === 'nearby' ? 'active' : ''}" data-rscope="nearby">📍 Within ${tourRadarData.rangeMi || 100} mi (${nearby.length})</button>
+          <button type="button" class="tour-filter-btn ${tourRadarScope === 'anywhere' ? 'active' : ''}" data-rscope="anywhere">🌎 Anywhere on Tour (${anywhere.length})</button>
+        </div>
+        <span style="font-size:11px;color:var(--text-secondary)">Scanned ${tourRadarData.scannedCount || 0} library artists</span>
+      </div>
+    `;
+
+    if (!list.length) {
+      body.innerHTML = bar + `<div class="radio-dir-empty">${tourRadarScope === 'nearby' ? `None of your scanned library artists have shows within ${tourRadarData.rangeMi || 100} mi of ${escapeHtml(tourRadarData.city || localShowsCity)} right now. Try "Anywhere on Tour" or change city above!` : 'No upcoming tour dates found for your library artists.'}</div>`;
+    } else {
+      const rows = list.map((ev) => {
+        const dt = formatTourDateBadge(ev.date);
+        const distBadge = ev.distanceMi != null ? `<span class="tour-near-badge">📍 ${ev.distanceMi} mi</span>` : '';
+        const price = ev.lowestPrice ? `<span class="tour-price-pill">From $${ev.lowestPrice}</span>` : '';
+        return `
+          <div class="tour-event-row${ev.distanceMi != null && ev.distanceMi <= 100 ? ' is-near' : ''}">
+            <div class="tour-date-box">
+              <div class="tour-date-mon">${dt.mon}</div>
+              <div class="tour-date-day">${dt.day}</div>
+              <div class="tour-date-yr">${dt.yr}</div>
+            </div>
+            <div class="tour-event-info">
+              <div class="tour-event-city">${escapeHtml(ev.artist)} ${distBadge}</div>
+              <div class="tour-event-venue">${escapeHtml([ev.venue, ev.displayLocation || ev.city].filter(Boolean).join(' • '))}</div>
+            </div>
+            <div class="tour-event-cta">
+              ${price}
+              ${ev.url ? `<a class="tour-tickets-btn" href="${escapeHtml(ev.url)}" target="_blank" rel="noopener">Tickets ↗</a>` : ''}
+            </div>
+          </div>
+        `;
+      }).join('');
+      body.innerHTML = bar + `<div class="tour-events-list">${rows}</div>`;
+    }
+
+    body.querySelectorAll('[data-rscope]').forEach((b) => {
+      b.addEventListener('click', () => {
+        tourRadarScope = b.getAttribute('data-rscope') || 'nearby';
+        renderTourRadarContent();
+      });
+    });
+  }
+
+  async function openTourRadarModal(forceCity = '') {
+    const modal = $('tour-modal');
+    if (!modal) return;
+    modal.classList.remove('hidden');
+    if (forceCity) {
+      localShowsCity = forceCity;
+      localStorage.setItem(LOCAL_CITY_KEY, forceCity);
+      syncLocalCityLabels();
+    }
+    setTourModalMode('radar');
+    if ($('tour-modal-title')) $('tour-modal-title').textContent = `My Artists Near ${shortCityLabel(localShowsCity)}`;
+    if ($('tour-modal-sub')) $('tour-modal-sub').textContent = `Scanning your Navidrome library artists on SeatGeek within 100 mi of ${localShowsCity}`;
+    if ($('local-city-input')) $('local-city-input').value = localShowsCity;
+
+    if (tourRadarData && tourRadarData.city?.toLowerCase() === localShowsCity.toLowerCase()) {
+      renderTourRadarContent();
+      return;
+    }
+
+    if ($('tour-modal-body')) {
+      $('tour-modal-body').innerHTML = `<div class="radio-dir-empty">Scanning your Navidrome library artists for upcoming shows near ${escapeHtml(localShowsCity)}…</div>`;
+    }
+    try {
+      const artists = await getLibraryArtistSample();
+      if (!artists.length) throw new Error('No artists found in your Navidrome library');
+      const r = await fetch('/api/tour-radar', {
+        method: 'POST',
+        headers: userApiHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ artists, city: localShowsCity, rangeMi: 100 })
+      });
+      const data = await r.json();
+      if (!r.ok) throw new Error(data.error || 'Could not scan tour radar');
+      tourRadarData = data;
+      tourRadarScope = (data.nearby && data.nearby.length) ? 'nearby' : 'anywhere';
+      renderTourRadarContent();
+    } catch (err) {
+      if ($('tour-modal-body')) {
+        $('tour-modal-body').innerHTML = `<div class="radio-dir-empty">Tour Radar error: ${escapeHtml(err.message)}</div>`;
+      }
+    }
+  }
+
+  $('tour-tab-radar')?.addEventListener('click', () => openTourRadarModal());
+
+  // --- Sleep Timer with Gentle 10-Second Fade-Out ---
+  const sleepTimerState = {
+    mode: null, // 'timed' | 'eot' | null
+    endTs: 0,
+    tickId: null,
+    savedVolume: null
+  };
+
+  function formatSleepCountdown(ms) {
+    const sec = Math.max(0, Math.ceil(ms / 1000));
+    const m = Math.floor(sec / 60);
+    const s = sec % 60;
+    return `${m}:${String(s).padStart(2, '0')}`;
+  }
+
+  function updateSleepTimerUI() {
+    const active = Boolean(sleepTimerState.mode);
+    const label = sleepTimerState.mode === 'eot'
+      ? 'End'
+      : sleepTimerState.mode === 'timed'
+        ? formatSleepCountdown(sleepTimerState.endTs - Date.now())
+        : '';
+    [$('player-sleep-btn'), $('np-sleep-btn')].forEach((b) => b?.classList.toggle('is-active', active));
+    [$('player-sleep-badge'), $('np-sleep-badge')].forEach((el) => {
+      if (!el) return;
+      el.textContent = label;
+      el.classList.toggle('hidden', !active);
+    });
+    const banner = $('sleep-active-banner');
+    const cancelBtn = $('sleep-cancel-btn');
+    if (banner) {
+      banner.classList.toggle('hidden', !active);
+      if (active) {
+        banner.textContent = sleepTimerState.mode === 'eot'
+          ? '🌙 Pausing automatically at the end of the current track'
+          : `🌙 Pausing in ${label} (with gentle 10s fade-out)`;
+      }
+    }
+    if (cancelBtn) cancelBtn.classList.toggle('hidden', !active);
+  }
+
+  function clearSleepTimer(silent = false) {
+    if (sleepTimerState.tickId) {
+      clearInterval(sleepTimerState.tickId);
+      sleepTimerState.tickId = null;
+    }
+    if (sleepTimerState.savedVolume != null) {
+      audio.volume = sleepTimerState.savedVolume;
+      sleepTimerState.savedVolume = null;
+    }
+    sleepTimerState.mode = null;
+    sleepTimerState.endTs = 0;
+    updateSleepTimerUI();
+    if (!silent) showToast('Sleep timer cancelled');
+  }
+
+  function finishSleepTimer() {
+    const restoreVol = sleepTimerState.savedVolume != null ? sleepTimerState.savedVolume : (parseFloat($('volume-bar')?.value) || 0.9);
+    if (sleepTimerState.tickId) {
+      clearInterval(sleepTimerState.tickId);
+      sleepTimerState.tickId = null;
+    }
+    audio.pause();
+    audio.volume = restoreVol;
+    sleepTimerState.savedVolume = null;
+    sleepTimerState.mode = null;
+    sleepTimerState.endTs = 0;
+    updateSleepTimerUI();
+    showToast('🌙 Sleep timer paused playback — goodnight!');
+  }
+
+  function startSleepTimer(option) {
+    clearSleepTimer(true);
+    if (option === 'eot') {
+      sleepTimerState.mode = 'eot';
+      updateSleepTimerUI();
+      showToast('🌙 Sleep timer set: End of current track');
+      $('sleep-timer-modal')?.classList.add('hidden');
+      return;
+    }
+    const mins = Number(option || 0);
+    if (!mins || mins <= 0) return;
+    sleepTimerState.mode = 'timed';
+    sleepTimerState.endTs = Date.now() + mins * 60 * 1000;
+    sleepTimerState.savedVolume = audio.volume;
+    updateSleepTimerUI();
+    showToast(`🌙 Sleep timer set for ${mins} minutes`);
+    $('sleep-timer-modal')?.classList.add('hidden');
+
+    sleepTimerState.tickId = setInterval(() => {
+      if (sleepTimerState.mode !== 'timed') return;
+      const rem = sleepTimerState.endTs - Date.now();
+      if (rem <= 0) {
+        finishSleepTimer();
+        return;
+      }
+      if (rem <= 10000 && sleepTimerState.savedVolume != null) {
+        audio.volume = Math.max(0.01, sleepTimerState.savedVolume * (rem / 10000));
+      }
+      updateSleepTimerUI();
+    }, 500);
+  }
+
+  audio.addEventListener('ended', () => {
+    if (sleepTimerState.mode === 'eot') {
+      setTimeout(() => {
+        finishSleepTimer();
+      }, 60);
+    }
+  });
+
+  function openSleepTimerModal() {
+    updateSleepTimerUI();
+    $('sleep-timer-modal')?.classList.remove('hidden');
+  }
+
+  $('player-sleep-btn')?.addEventListener('click', (e) => { e.stopPropagation(); openSleepTimerModal(); });
+  $('np-sleep-btn')?.addEventListener('click', (e) => { e.stopPropagation(); openSleepTimerModal(); });
+  $('sleep-modal-close')?.addEventListener('click', () => $('sleep-timer-modal')?.classList.add('hidden'));
+  $('sleep-timer-modal')?.addEventListener('click', (e) => {
+    if (e.target.id === 'sleep-timer-modal') $('sleep-timer-modal').classList.add('hidden');
+  });
+  $('sleep-cancel-btn')?.addEventListener('click', () => {
+    clearSleepTimer(false);
+    $('sleep-timer-modal')?.classList.add('hidden');
+  });
+  document.querySelectorAll('[data-sleep-min]').forEach((btn) => {
+    btn.addEventListener('click', () => startSleepTimer(btn.getAttribute('data-sleep-min')));
+  });
+
   $('tour-search-input')?.addEventListener('input', (e) => {
     if (tourModalMode === 'boston') {
       bostonTextFilter = e.target.value || '';
