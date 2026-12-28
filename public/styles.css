@@ -4236,3 +4236,121 @@ svg {
   background: rgba(139, 92, 246, 0.25);
   border-color: rgba(167, 139, 250, 0.55);
 }
+
+/* Song Radio Pill, SSD Free Space Meter, Just Downloaded Strip */
+.song-radio-pill {
+  background: linear-gradient(135deg, rgba(168, 85, 247, 0.22), rgba(56, 189, 248, 0.2));
+  color: #e9d5ff;
+  border: 1px solid rgba(168, 85, 247, 0.45);
+  font-size: 11px;
+  font-weight: 700;
+  padding: 4px 8px;
+  border-radius: 999px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.song-radio-pill:hover {
+  filter: brightness(1.15);
+}
+.song-radio-row-btn svg {
+  fill: #c084fc;
+}
+.slsk-ssd-meter {
+  margin-top: 8px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+}
+.ssd-meter-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.ssd-meter-top strong {
+  color: #fff;
+}
+.ssd-meter-track {
+  height: 6px;
+  background: rgba(255, 255, 255, 0.1);
+  border-radius: 999px;
+  overflow: hidden;
+  margin-top: 6px;
+}
+.ssd-meter-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.35s ease;
+}
+.ssd-lock-note {
+  margin-top: 6px;
+  font-size: 11px;
+  color: #fbbf24;
+}
+.just-dl-strip {
+  display: flex;
+  gap: 10px;
+  overflow-x: auto;
+  padding-bottom: 6px;
+  scrollbar-width: thin;
+}
+.just-dl-card {
+  min-width: 175px;
+  max-width: 195px;
+  flex-shrink: 0;
+  text-align: left;
+  padding: 11px 12px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.045);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  color: #fff;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease, transform 0.12s ease;
+}
+.just-dl-card:hover {
+  background: rgba(29, 185, 84, 0.12);
+  border-color: rgba(29, 185, 84, 0.45);
+  transform: translateY(-2px);
+}
+.just-dl-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 6px;
+}
+.just-dl-ext {
+  font-size: 10px;
+  font-weight: 800;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: rgba(29, 185, 84, 0.2);
+  color: #86efac;
+}
+.just-dl-time {
+  font-size: 10px;
+  color: var(--text-secondary);
+}
+.just-dl-title {
+  font-size: 13px;
+  font-weight: 700;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.just-dl-artist {
+  font-size: 11px;
+  color: var(--text-secondary);
+  margin-top: 2px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+@media (max-width: 768px) {
+  .player-now .song-radio-pill {
+    display: none !important;
+  }
+}

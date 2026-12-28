@@ -104,6 +104,7 @@
 
   const DEFAULT_SETTINGS = {
     maxBitRate: '0', // '0' = Original / Lossless
+    crossfadeSec: 0,
     syncIntervalSec: 10,
     radioMetaIntervalSec: 12,
     showQuickPicks: true,
@@ -1014,6 +1015,23 @@
       const r = await fetch(`/api/slskd-downloads?slskdUrl=${encodeURIComponent(base)}`, { headers: userApiHeaders() });
       const data = await r.json();
       if (!r.ok) throw new Error(data.error || 'Could not load transfers');
+      const ssdEl = $('slsk-ssd-meter');
+      if (ssdEl && data.storage && data.storage.totalBytes > 0) {
+        const gb = (b) => `${(Number(b || 0) / (1024 * 1024 * 1024)).toFixed(0)} GB`;
+        const pct = Number(data.storage.usedPct || 0);
+        const barColor = pct >= 90 ? '#ef4444' : pct >= 75 ? '#f59e0b' : '#1db954';
+        ssdEl.classList.remove('hidden');
+        ssdEl.innerHTML = `
+          <div class="ssd-meter-top">
+            <span>💾 Music SSD Free Space</span>
+            <strong>${gb(data.storage.freeBytes)} free</strong> of ${gb(data.storage.totalBytes)} (${pct}% used)
+          </div>
+          <div class="ssd-meter-track"><div class="ssd-meter-fill" style="width:${pct}%;background:${barColor}"></div></div>
+          ${data.slskdAllowed === false ? '<div class="ssd-lock-note">🔒 Soulseek downloads are restricted to allowed users on this server.</div>' : ''}
+        `;
+      } else if (ssdEl) {
+        ssdEl.classList.add('hidden');
+      }
       const transfers = data.transfers || [];
       const active = Number(data.activeCount || 0);
       const badge = $('topbar-dl-badge');
@@ -1672,6 +1690,8 @@
       $('np-album-btn')?.classList.add('hidden');
       $('player-tour-btn')?.classList.add('hidden');
       $('np-tour-btn')?.classList.add('hidden');
+      $('player-song-radio-btn')?.classList.add('hidden');
+      $('np-song-radio-btn')?.classList.add('hidden');
       $('np-radio-bar')?.classList.add('hidden');
       $('player-speed-btn').classList.add('hidden');
       $('np-speed-btn').classList.add('hidden');
@@ -1802,6 +1822,59 @@
     updatePlayerUI();
     if (state.currentItem?.type === 'podcast') syncCurrentPodcastProgress(false);
   });
+  // --- Smooth Track Crossfade (Library Songs Only) ---
+  let crossfadeFadeInTimer = null;
+  let crossfadeActiveOut = false;
+
+  function getUserTargetVolume() {
+    return Math.max(0.05, Math.min(1, parseFloat($('volume-bar')?.value) || 0.9));
+  }
+
+  audio.addEventListener('timeupdate', () => {
+    const cf = Number(state.settings?.crossfadeSec || 0);
+    if (!cf || cf <= 0) return;
+    if (state.currentItem?.type !== 'song') return;
+    if (sleepTimerState?.mode === 'timed' && (sleepTimerState.endTs - Date.now()) <= 11000) return;
+    if (!audio.duration || !Number.isFinite(audio.duration) || audio.duration < cf * 2 + 4) return;
+    const rem = audio.duration - audio.currentTime;
+    if (rem > 0.15 && rem <= cf) {
+      crossfadeActiveOut = true;
+      const baseVol = getUserTargetVolume();
+      audio.volume = Math.max(0.02, baseVol * (rem / cf));
+    } else if (crossfadeActiveOut && rem > cf) {
+      crossfadeActiveOut = false;
+      audio.volume = getUserTargetVolume();
+    }
+  });
+
+  audio.addEventListener('play', () => {
+    const cf = Number(state.settings?.crossfadeSec || 0);
+    if (!cf || cf <= 0 || state.currentItem?.type !== 'song') {
+      if (crossfadeActiveOut) {
+        crossfadeActiveOut = false;
+        audio.volume = getUserTargetVolume();
+      }
+      return;
+    }
+    if (audio.currentTime > 1.5) return;
+    crossfadeActiveOut = false;
+    if (crossfadeFadeInTimer) clearInterval(crossfadeFadeInTimer);
+    const targetVol = getUserTargetVolume();
+    const fadeMs = Math.min(cf, 3) * 1000;
+    const startTs = Date.now();
+    audio.volume = Math.min(targetVol, 0.04);
+    crossfadeFadeInTimer = setInterval(() => {
+      const elapsed = Date.now() - startTs;
+      if (elapsed >= fadeMs || audio.paused) {
+        clearInterval(crossfadeFadeInTimer);
+        crossfadeFadeInTimer = null;
+        if (!audio.paused) audio.volume = targetVol;
+        return;
+      }
+      audio.volume = Math.max(0.04, targetVol * (elapsed / fadeMs));
+    }, 60);
+  });
+
   audio.addEventListener('ended', () => {
     if (state.currentItem?.type === 'podcast') {
       syncCurrentPodcastProgress(true);
@@ -1902,6 +1975,24 @@
     return '';
   }
 
+  // --- Start Song Radio (AI Mix seeded from any track) ---
+  function startSongRadio(song) {
+    if (!song || !song.title) return;
+    const label = song.artist ? `${song.title} by ${song.artist}` : song.title;
+    const prompt = `Song Radio based on "${label}" — matching mood, era, and energy`;
+    openAiPlaylistModal();
+    if ($('ai-pl-input')) $('ai-pl-input').value = prompt;
+    runAiPlaylistGenerator(prompt);
+  }
+
+  $('player-song-radio-btn')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (state.currentItem?.type === 'song') startSongRadio(state.currentItem);
+  });
+  $('np-song-radio-btn')?.addEventListener('click', () => {
+    if (state.currentItem?.type === 'song') startSongRadio(state.currentItem);
+  });
+
   function updateNowPlayingTourBtns(isRadio, radioMeta) {
     const artist = isRadio ? String(radioMeta?.artist || '').trim() : (state.currentItem?.type === 'song' ? String(state.currentItem.artist || '').trim() : '');
     const show = Boolean(artist && artist.toLowerCase() !== 'unknown artist');
@@ -1910,6 +2001,9 @@
       btn.classList.toggle('hidden', !show);
       if (show) btn.title = `See upcoming tour dates for ${artist}`;
     });
+    const showSongRadio = Boolean(!isRadio && state.currentItem?.type === 'song' && state.currentItem?.title);
+    $('player-song-radio-btn')?.classList.toggle('hidden', !showSongRadio);
+    $('np-song-radio-btn')?.classList.toggle('hidden', !showSongRadio);
   }
 
   function formatTourDateBadge(isoDate) {
@@ -3837,6 +3931,9 @@
       </div>
       <div class="track-duration">${formatTime(song.duration)}</div>
       <div class="track-actions">
+        <button class="icon-btn song-radio-row-btn" title="Start AI Song Radio from this track" aria-label="Song Radio">
+          <svg viewBox="0 0 24 24"><path d="M12 2l2.1 6.2L20 10l-5.9 1.8L12 18l-2.1-6.2L4 10l5.9-1.8L12 2z"/></svg>
+        </button>
         <button class="icon-btn add-pl-btn" title="Add to playlist" aria-label="Add to playlist">
           <svg viewBox="0 0 24 24"><path d="M14 10H2v2h12v-2zm0-4H2v2h12V6zm4 8v-4h-2v4h-4v2h4v4h2v-4h4v-2h-4zM2 16h8v-2H2v2z"/></svg>
         </button>
@@ -3847,6 +3944,10 @@
       </div>
     `;
     row.addEventListener('click', () => playSongList(allSongs, idx));
+    row.querySelector('.song-radio-row-btn')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      startSongRadio(song);
+    });
     row.querySelector('.add-pl-btn').addEventListener('click', (e) => {
       e.stopPropagation();
       openAddToPlaylistModal([song.id], song.title);
@@ -3943,6 +4044,53 @@
       liveSlot.id = 'home-live-radio-slot';
       liveSlot.className = 'section home-live-wrap hidden';
       vc.appendChild(liveSlot);
+
+      // Just Downloaded strip (newest Soulseek / SSD tracks, 1-click play)
+      const justDlSlot = document.createElement('section');
+      justDlSlot.id = 'home-just-downloaded-slot';
+      justDlSlot.className = 'section hidden';
+      vc.appendChild(justDlSlot);
+      fetch('/api/recent-downloads?limit=8', { headers: userApiHeaders() })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data) => {
+          const items = data?.items || [];
+          if (!items.length || state.view !== 'home') return;
+          justDlSlot.classList.remove('hidden');
+          justDlSlot.innerHTML = `
+            <div class="section-header">
+              <h2>⬇️ Just Downloaded</h2>
+              <button type="button" class="btn-ghost-sm" id="home-open-dl-drawer">Downloads</button>
+            </div>
+            <div class="just-dl-strip"></div>
+          `;
+          justDlSlot.querySelector('#home-open-dl-drawer')?.addEventListener('click', openSlskdDrawer);
+          const strip = justDlSlot.querySelector('.just-dl-strip');
+          items.forEach((it) => {
+            const card = document.createElement('button');
+            card.type = 'button';
+            card.className = 'just-dl-card';
+            card.innerHTML = `
+              <div class="just-dl-top">
+                <span class="just-dl-ext">${escapeHtml(it.ext || 'AUDIO')}</span>
+                <span class="just-dl-time">${formatRelativeTime(it.mtimeMs)}</span>
+              </div>
+              <div class="just-dl-title">${escapeHtml(it.title)}</div>
+              <div class="just-dl-artist">${escapeHtml(it.artist || 'Unknown Artist')}</div>
+            `;
+            card.addEventListener('click', async () => {
+              const song = await findSongInNavidrome(it.artist, it.title, true);
+              if (song) {
+                playSongList([song], 0);
+                showToast(`Playing "${song.title}"`);
+              } else {
+                showToast(`"${it.title}" is indexing in Navidrome — scanning now…`);
+                api('startScan').catch(() => {});
+              }
+            });
+            strip.appendChild(card);
+          });
+        })
+        .catch(() => {});
 
       // Continue Listening (Audiobooks + Podcasts, merged by most recently played)
       if (state.settings.showPodcastsOnHome !== false) {
@@ -5203,6 +5351,18 @@
               <option value="128"${String(s.maxBitRate) === '128' ? ' selected' : ''}>128 kbps MP3</option>
             </select>
           </div>
+          <div class="settings-row">
+            <div>
+              <div class="settings-label">Track Crossfade</div>
+              <div class="settings-desc">Smoothly fade between consecutive library songs (off for radio &amp; podcasts)</div>
+            </div>
+            <select id="setting-crossfade" class="settings-select">
+              <option value="0"${Number(s.crossfadeSec || 0) === 0 ? ' selected' : ''}>Off</option>
+              <option value="2"${Number(s.crossfadeSec) === 2 ? ' selected' : ''}>2 seconds</option>
+              <option value="4"${Number(s.crossfadeSec) === 4 ? ' selected' : ''}>4 seconds</option>
+              <option value="6"${Number(s.crossfadeSec) === 6 ? ' selected' : ''}>6 seconds</option>
+            </select>
+          </div>
         </div>
 
         <div class="settings-card" id="set-sec-radio">
@@ -5393,6 +5553,12 @@
     $('setting-bitrate').addEventListener('change', (e) => {
       saveSettings({ maxBitRate: e.target.value });
       showToast('Streaming quality updated (applies to next track)');
+    });
+
+    $('setting-crossfade')?.addEventListener('change', (e) => {
+      const sec = Number(e.target.value || 0);
+      saveSettings({ crossfadeSec: sec });
+      showToast(sec > 0 ? `Track crossfade set to ${sec}s` : 'Track crossfade turned off');
     });
 
     $('setting-sync').addEventListener('change', (e) => {

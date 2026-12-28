@@ -16,6 +16,7 @@ const SLSKD_API_KEY = process.env.SLSKD_API_KEY || '';
 const MUSIC_DIR = (process.env.MUSIC_DIR || '/music').replace(/\/+$/, '');
 const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || '').trim();
 const SEATGEEK_CLIENT_ID = (process.env.SEATGEEK_CLIENT_ID || '').trim();
+const SLSKD_ALLOWED_USERS = (process.env.SLSKD_ALLOWED_USERS || '').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
 const DEFAULT_ABS_URL = (process.env.ABS_URL || '').replace(/\/+$/, '');
 const DEFAULT_ABS_TOKEN = process.env.ABS_TOKEN || '';
 const DEFAULT_AUDD_TOKEN = process.env.AUDD_API_TOKEN || '';
@@ -2595,6 +2596,72 @@ function readAudioTags(filePath) {
   return tags;
 }
 
+// --- Optional Per-User Soulseek Allowlist, SSD Free Space Meter & Recent Downloads ---
+function isSlskdAllowedForReq(req, urlObj) {
+  if (!SLSKD_ALLOWED_USERS.length) return true;
+  const u = String(getReqUser(req, urlObj) || '').trim().toLowerCase();
+  return Boolean(u && SLSKD_ALLOWED_USERS.includes(u));
+}
+
+function getMusicStorageStats() {
+  if (!MUSIC_DIR || !fs.existsSync(MUSIC_DIR)) return null;
+  try {
+    const st = fs.statfsSync(MUSIC_DIR);
+    const bsize = Number(st.bsize || 4096);
+    const totalBytes = Number(st.blocks || 0) * bsize;
+    const freeBytes = Number(st.bavail || st.bfree || 0) * bsize;
+    const usedBytes = Math.max(0, totalBytes - freeBytes);
+    const usedPct = totalBytes > 0 ? Math.round((usedBytes / totalBytes) * 100) : 0;
+    return { totalBytes, freeBytes, usedBytes, usedPct };
+  } catch {
+    return null;
+  }
+}
+
+let recentDownloadsCache = { ts: 0, items: [] };
+
+function getRecentMusicDownloads(limit = 10) {
+  if (Date.now() - recentDownloadsCache.ts < 30000 && recentDownloadsCache.items.length) {
+    return recentDownloadsCache.items.slice(0, limit);
+  }
+  if (!MUSIC_DIR || !fs.existsSync(MUSIC_DIR)) return [];
+  const AUDIO_RE = /\.(flac|mp3|m4a|aac|ogg|opus|wav)$/i;
+  const found = [];
+  const walk = (dir) => {
+    let entries = [];
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const ent of entries) {
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) walk(full);
+      else if (ent.isFile() && AUDIO_RE.test(ent.name)) {
+        try {
+          const st = fs.statSync(full);
+          found.push({ full, mtimeMs: st.mtimeMs, size: st.size });
+        } catch {}
+      }
+    }
+  };
+  walk(MUSIC_DIR);
+  found.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  const items = found.slice(0, 15).map((f) => {
+    const tags = readAudioTags(f.full);
+    const ext = path.extname(f.full).slice(1).toUpperCase();
+    const stem = path.basename(f.full, path.extname(f.full)).replace(/^\d+[\s._-]+/, '');
+    const parent = path.basename(path.dirname(f.full));
+    const grandParent = path.basename(path.dirname(path.dirname(f.full)));
+    return {
+      title: tags.title || stem,
+      artist: tags.artist || tags.albumArtist || (grandParent !== path.basename(MUSIC_DIR) ? grandParent : parent),
+      album: tags.album || (parent !== path.basename(MUSIC_DIR) ? parent : ''),
+      ext,
+      size: f.size,
+      mtimeMs: Math.round(f.mtimeMs)
+    };
+  });
+  recentDownloadsCache = { ts: Date.now(), items };
+  return items.slice(0, limit);
+}
+
 // --- Library Duplicate Index & Prevention ---
 let musicIndexCache = { ts: 0, byArtistTitle: new Map() };
 
@@ -2609,6 +2676,7 @@ function normDedupKey(str) {
 
 function invalidateMusicIndex() {
   musicIndexCache.ts = 0;
+  recentDownloadsCache.ts = 0;
 }
 
 function getMusicLibraryIndex() {
@@ -3467,6 +3535,7 @@ const server = http.createServer(async (req, res) => {
 
   // Enqueue a download directly in slskd
   if (pathname === '/api/slskd-download' && req.method === 'POST') {
+    if (!isSlskdAllowedForReq(req, urlObj)) return sendJson(res, 403, { queued: false, ok: false, error: 'Soulseek downloads are restricted to allowed users on this server' });
     try {
       const body = await readJsonBody(req);
       const result = await enqueueSlskdDownload(body.slskdUrl, body.username, body.filename, body.size);
@@ -3478,6 +3547,7 @@ const server = http.createServer(async (req, res) => {
 
   // Auto-search Soulseek, pick best match, and immediately enqueue download
   if (pathname === '/api/slskd-auto-download' && req.method === 'POST') {
+    if (!isSlskdAllowedForReq(req, urlObj)) return sendJson(res, 403, { queued: false, ok: false, error: 'Soulseek downloads are restricted to allowed users on this server' });
     try {
       const body = await readJsonBody(req);
       const result = await autoDownloadSlskdTrack({
@@ -3535,13 +3605,24 @@ const server = http.createServer(async (req, res) => {
     try {
       const slskdUrl = urlObj.searchParams.get('slskdUrl') || '';
       const data = await listSlskdTransfers(slskdUrl);
-      return sendJson(res, 200, data);
+      return sendJson(res, 200, {
+        ...data,
+        storage: getMusicStorageStats(),
+        slskdAllowed: isSlskdAllowedForReq(req, urlObj)
+      });
     } catch (err) {
-      return sendJson(res, 502, { transfers: [], activeCount: 0, error: err.message });
+      return sendJson(res, 502, {
+        transfers: [],
+        activeCount: 0,
+        storage: getMusicStorageStats(),
+        slskdAllowed: isSlskdAllowedForReq(req, urlObj),
+        error: err.message
+      });
     }
   }
 
   if (pathname === '/api/slskd-cancel' && req.method === 'POST') {
+    if (!isSlskdAllowedForReq(req, urlObj)) return sendJson(res, 403, { queued: false, ok: false, error: 'Soulseek downloads are restricted to allowed users on this server' });
     try {
       const body = await readJsonBody(req);
       const resData = await cancelSlskdTransfer(body.slskdUrl, body.username, body.id);
@@ -3552,6 +3633,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (pathname === '/api/slskd-retry' && req.method === 'POST') {
+    if (!isSlskdAllowedForReq(req, urlObj)) return sendJson(res, 403, { queued: false, ok: false, error: 'Soulseek downloads are restricted to allowed users on this server' });
     try {
       const body = await readJsonBody(req);
       if (body.username && body.id) {
@@ -3577,6 +3659,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (pathname === '/api/slskd-clear-completed' && req.method === 'POST') {
+    if (!isSlskdAllowedForReq(req, urlObj)) return sendJson(res, 403, { queued: false, ok: false, error: 'Soulseek downloads are restricted to allowed users on this server' });
     try {
       const body = await readJsonBody(req);
       const resData = await clearCompletedSlskdTransfers(body.slskdUrl);
@@ -3588,6 +3671,7 @@ const server = http.createServer(async (req, res) => {
 
   // 1-Click Full Album auto-search & batch download via Soulseek
   if (pathname === '/api/slskd-auto-album' && req.method === 'POST') {
+    if (!isSlskdAllowedForReq(req, urlObj)) return sendJson(res, 403, { queued: false, ok: false, error: 'Soulseek downloads are restricted to allowed users on this server' });
     try {
       const body = await readJsonBody(req);
       const result = await autoDownloadSlskdAlbum({
@@ -3600,6 +3684,16 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, result);
     } catch (err) {
       return sendJson(res, 502, { queued: false, error: err.message });
+    }
+  }
+
+  // Recently downloaded audio files on the mounted music SSD (for Home "Just Downloaded" strip)
+  if (pathname === '/api/recent-downloads' && req.method === 'GET') {
+    try {
+      const limit = Math.max(1, Math.min(15, Number(urlObj.searchParams.get('limit') || 10)));
+      return sendJson(res, 200, { items: getRecentMusicDownloads(limit), storage: getMusicStorageStats() });
+    } catch (err) {
+      return sendJson(res, 500, { items: [], error: err.message });
     }
   }
 

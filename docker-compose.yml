@@ -16,6 +16,7 @@ services:
       - SLSKD_USERNAME=${SLSKD_USERNAME:-}
       - SLSKD_PASSWORD=${SLSKD_PASSWORD:-}
       - MUSIC_DIR=/music
+      - SLSKD_ALLOWED_USERS=${SLSKD_ALLOWED_USERS:-}
       - ABS_URL=${ABS_URL:-}
       - ABS_TOKEN=${ABS_TOKEN:-}
       - AUDD_API_TOKEN=${AUDD_API_TOKEN:-}
