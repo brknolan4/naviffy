@@ -1743,6 +1743,8 @@
       $('np-song-radio-btn')?.classList.add('hidden');
       $('player-video-btn')?.classList.add('hidden');
       $('np-video-btn')?.classList.add('hidden');
+      $('player-bio-btn')?.classList.add('hidden');
+      $('np-bio-btn')?.classList.add('hidden');
       $('np-radio-bar')?.classList.add('hidden');
       $('player-speed-btn').classList.add('hidden');
       $('np-speed-btn').classList.add('hidden');
@@ -2068,6 +2070,203 @@
     openCurrentTrackVideo();
   });
 
+  // --- Live Top-Song Ranking Pill & Band Bio Modal ---
+  let lastRankLookupKey = '';
+  const clientArtistInfoCache = new Map();
+
+  function getCurrentArtistAndTitle() {
+    if (state.currentItem?.type === 'radio' && state.radioNowPlaying?.title) {
+      return { artist: String(state.radioNowPlaying.artist || '').trim(), title: String(state.radioNowPlaying.title || '').trim() };
+    }
+    if (state.currentItem?.type === 'song' && state.currentItem?.title) {
+      return { artist: String(state.currentItem.artist || '').trim(), title: String(state.currentItem.title || '').trim() };
+    }
+    return { artist: '', title: '' };
+  }
+
+  function setBioRankPillLabel(show, text, isRanked = false) {
+    [$('player-bio-btn'), $('np-bio-btn')].forEach((btn) => {
+      if (!btn) return;
+      btn.classList.toggle('hidden', !show);
+      if (show) {
+        btn.textContent = text;
+        btn.classList.toggle('is-ranked', Boolean(isRanked));
+      }
+    });
+  }
+
+  async function updateNowPlayingRankBadge(isRadio, radioMeta) {
+    const artist = isRadio ? String(radioMeta?.artist || '').trim() : (state.currentItem?.type === 'song' ? String(state.currentItem.artist || '').trim() : '');
+    const title = isRadio ? String(radioMeta?.title || '').trim() : (state.currentItem?.type === 'song' ? String(state.currentItem.title || '').trim() : '');
+    if (!artist || artist.toLowerCase() === 'unknown artist') {
+      lastRankLookupKey = '';
+      setBioRankPillLabel(false, '🧠 Bio', false);
+      return;
+    }
+    const key = `${artist.toLowerCase()}||${title.toLowerCase()}`;
+    if (clientArtistInfoCache.has(key)) {
+      const cached = clientArtistInfoCache.get(key);
+      const label = cached.songRank ? `🏆 #${cached.songRank} Top Song` : '🧠 Band Bio';
+      setBioRankPillLabel(true, label, Boolean(cached.songRank));
+      return;
+    }
+    if (lastRankLookupKey === key) return;
+    lastRankLookupKey = key;
+    setBioRankPillLabel(true, '🧠 Band Bio', false);
+    try {
+      const r = await fetch(`/api/artist-info?artist=${encodeURIComponent(artist)}&title=${encodeURIComponent(title)}`, { headers: userApiHeaders() });
+      if (!r.ok) return;
+      const data = await r.json();
+      clientArtistInfoCache.set(key, data);
+      const cur = getCurrentArtistAndTitle();
+      if (`${cur.artist.toLowerCase()}||${cur.title.toLowerCase()}` !== key) return;
+      const label = data.songRank ? `🏆 #${data.songRank} Top Song` : '🧠 Band Bio';
+      setBioRankPillLabel(true, label, Boolean(data.songRank));
+    } catch {
+      // keep default Band Bio pill
+    }
+  }
+
+  async function openBandBioModal(artistName, currentTitle = '') {
+    const cleanArtist = String(artistName || '').trim();
+    if (!cleanArtist) return;
+    const modal = $('artist-bio-modal');
+    if (!modal) return;
+    modal.classList.remove('hidden');
+    if ($('bio-modal-title')) $('bio-modal-title').textContent = cleanArtist;
+    if ($('bio-modal-sub')) $('bio-modal-sub').textContent = 'Loading biography & top songs…';
+    if ($('bio-modal-body')) $('bio-modal-body').innerHTML = `<div class="radio-dir-empty">Fetching biography and top songs for ${escapeHtml(cleanArtist)}…</div>`;
+
+    try {
+      const cacheKey = `${cleanArtist.toLowerCase()}||${String(currentTitle || '').toLowerCase()}`;
+      let data = clientArtistInfoCache.get(cacheKey);
+      if (!data) {
+        const r = await fetch(`/api/artist-info?artist=${encodeURIComponent(cleanArtist)}&title=${encodeURIComponent(currentTitle || '')}`, { headers: userApiHeaders() });
+        data = await r.json();
+        if (!r.ok) throw new Error(data.error || 'Could not load band info');
+        clientArtistInfoCache.set(cacheKey, data);
+      }
+
+      const displayName = data.artist || cleanArtist;
+      if ($('bio-modal-title')) $('bio-modal-title').textContent = displayName;
+      if ($('bio-modal-sub')) {
+        $('bio-modal-sub').textContent = data.description || 'Artist biography & most popular tracks';
+      }
+
+      const rankBanner = data.queryTitle
+        ? data.songRank
+          ? `<div class="bio-rank-banner">🏆 <strong>"${escapeHtml(data.queryTitle)}"</strong> is ranked <strong>#${data.songRank}</strong> in ${escapeHtml(displayName)}'s Top ${data.totalRanked} songs!</div>`
+          : `<div class="bio-rank-banner is-deep">💎 <strong>"${escapeHtml(data.queryTitle)}"</strong> is a deep cut (outside ${escapeHtml(displayName)}'s Top ${data.totalRanked || 25} hits).</div>`
+        : '';
+
+      const heroHtml = `
+        <div class="bio-hero">
+          ${data.image ? `<img class="bio-hero-img" src="${escapeHtml(data.image)}" alt="" />` : ''}
+          <div style="min-width:0;flex:1">
+            <div class="bio-text">${escapeHtml(data.bio || 'No biography available on Wikipedia for this artist.')}</div>
+            <div class="bio-quick-links">
+              <button type="button" id="bio-open-tour" class="tour-pill-btn">🎫 Tour Dates</button>
+              <button type="button" id="bio-open-concerts" class="btn-secondary" style="padding:5px 10px;font-size:12px">🎸 Archive Concerts</button>
+              <button type="button" id="bio-open-aimix" class="song-radio-pill" style="padding:5px 10px;font-size:12px">✨ Artist AI Mix</button>
+              ${data.wikiUrl ? `<a class="btn-ghost-sm" href="${escapeHtml(data.wikiUrl)}" target="_blank" rel="noopener">Wikipedia ↗</a>` : ''}
+            </div>
+          </div>
+        </div>
+      `;
+
+      const topSongs = Array.isArray(data.topSongs) ? data.topSongs.slice(0, 15) : [];
+      const songsHtml = topSongs.length
+        ? `<div class="bio-songs-hdr">Top Songs by ${escapeHtml(displayName)}</div>
+           <div class="bio-songs-list">
+             ${topSongs.map((s) => {
+               const isCur = data.songRank && s.rank === data.songRank;
+               return `
+                 <div class="bio-song-row${isCur ? ' is-current' : ''}">
+                   <div class="bio-song-rank">#${s.rank}</div>
+                   <div class="history-meta">
+                     <div class="history-title">${escapeHtml(s.title)}${isCur ? ' <span class="bio-now-tag">Now Playing</span>' : ''}</div>
+                     <div class="history-sub">${escapeHtml([s.album, s.year].filter(Boolean).join(' • '))}</div>
+                   </div>
+                   <div class="history-actions">
+                     ${s.previewUrl ? `<button type="button" class="band-listen-btn bio-prev-btn" data-prev="${escapeHtml(s.previewUrl)}" data-title="${escapeHtml(s.title)}" data-artist="${escapeHtml(s.artist)}">▶ 30s</button>` : ''}
+                     <button type="button" class="slsk-auto-btn bio-dl-btn" data-title="${escapeHtml(s.title)}" data-artist="${escapeHtml(s.artist)}">⬇ Get</button>
+                   </div>
+                 </div>
+               `;
+             }).join('')}
+           </div>`
+        : '<div class="radio-dir-empty">No top tracks found for this artist.</div>';
+
+      const body = $('bio-modal-body');
+      body.innerHTML = rankBanner + heroHtml + songsHtml;
+
+      $('bio-open-tour')?.addEventListener('click', () => {
+        modal.classList.add('hidden');
+        openArtistTourDates(displayName);
+      });
+      $('bio-open-concerts')?.addEventListener('click', () => {
+        modal.classList.add('hidden');
+        state.concertQuery = displayName;
+        navigate('concerts');
+      });
+      $('bio-open-aimix')?.addEventListener('click', () => {
+        modal.classList.add('hidden');
+        openAiPlaylistModal();
+        const p = `Best of ${displayName} and similar artists`;
+        if ($('ai-pl-input')) $('ai-pl-input').value = p;
+        runAiPlaylistGenerator(p);
+      });
+
+      body.querySelectorAll('.bio-prev-btn').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const url = btn.getAttribute('data-prev');
+          const t = btn.getAttribute('data-title');
+          const a = btn.getAttribute('data-artist');
+          if (!url) return;
+          if (!audio.paused) audio.pause();
+          bandPreviewAudio.src = url;
+          bandPreviewAudio.play().catch(() => {});
+          showToast(`🎧 30s Preview: "${t}" by ${a}`);
+        });
+      });
+
+      body.querySelectorAll('.bio-dl-btn').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const t = btn.getAttribute('data-title');
+          const a = btn.getAttribute('data-artist');
+          btn.disabled = true;
+          btn.textContent = 'Searching…';
+          await autoDownloadRadioTrack({ artist: a, title: t, station: `${displayName} Top Songs` });
+          btn.textContent = 'Queued ✓';
+          btn.classList.add('is-done');
+          refreshSlskdBadge();
+        });
+      });
+    } catch (err) {
+      if ($('bio-modal-body')) $('bio-modal-body').innerHTML = `<div class="radio-dir-empty">Could not load band bio: ${escapeHtml(err.message)}</div>`;
+    }
+  }
+
+  $('player-bio-btn')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const { artist, title } = getCurrentArtistAndTitle();
+    if (artist) openBandBioModal(artist, title);
+  });
+  $('np-bio-btn')?.addEventListener('click', () => {
+    const { artist, title } = getCurrentArtistAndTitle();
+    if (artist) openBandBioModal(artist, title);
+  });
+  $('bio-modal-close')?.addEventListener('click', () => {
+    stopBandPreview();
+    $('artist-bio-modal')?.classList.add('hidden');
+  });
+  $('artist-bio-modal')?.addEventListener('click', (e) => {
+    if (e.target.id === 'artist-bio-modal') {
+      stopBandPreview();
+      $('artist-bio-modal').classList.add('hidden');
+    }
+  });
+
   function updateNowPlayingTourBtns(isRadio, radioMeta) {
     const artist = isRadio ? String(radioMeta?.artist || '').trim() : (state.currentItem?.type === 'song' ? String(state.currentItem.artist || '').trim() : '');
     const show = Boolean(artist && artist.toLowerCase() !== 'unknown artist');
@@ -2082,6 +2281,7 @@
     const showVideo = Boolean((isRadio && radioMeta?.title) || (!isRadio && state.currentItem?.type === 'song' && state.currentItem?.title));
     $('player-video-btn')?.classList.toggle('hidden', !showVideo);
     $('np-video-btn')?.classList.toggle('hidden', !showVideo);
+    updateNowPlayingRankBadge(isRadio, radioMeta);
   }
 
   function formatTourDateBadge(isoDate) {

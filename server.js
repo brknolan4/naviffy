@@ -2291,6 +2291,138 @@ async function getLocalShowsForCity(rawCity = 'Boston, MA', force = false) {
   return result;
 }
 
+// --- Band Bio (Wikipedia) + Top Songs Ranking (iTunes) ---
+const artistInfoCache = new Map();
+
+async function fetchWikipediaArtistSummary(artist) {
+  const clean = String(artist || '').trim();
+  if (!clean) return null;
+  const trySummary = async (title) => {
+    try {
+      const url = `https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(title.replace(/\s+/g, '_'))}`;
+      const d = await httpsGetJson(url, 6000);
+      if (d && d.extract && d.type !== 'disambiguation') {
+        return {
+          title: d.title || clean,
+          description: d.description || '',
+          extract: d.extract || '',
+          image: d.thumbnail?.source || d.originalimage?.source || '',
+          wikiUrl: d.content_urls?.desktop?.page || ''
+        };
+      }
+    } catch {}
+    return null;
+  };
+
+  // 1. Direct lookup first, verify it's music-related if description exists
+  const direct = await trySummary(clean);
+  const musicRe = /band|musician|singer|songwriter|rapper|composer|duo|trio|group|artist|rock|pop|jazz|folk|blues|country|metal|hip hop|electronic|dj|orchestra|vocalist|guitarist|pianist/i;
+  if (direct && (!direct.description || musicRe.test(direct.description) || musicRe.test(direct.extract.slice(0, 260)))) {
+    return direct;
+  }
+
+  // 2. Fallback: Wikipedia search scoped to band/musician
+  try {
+    const sUrl = `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(clean + ' band OR musician OR singer')}&srlimit=3&format=json`;
+    const sData = await httpsGetJson(sUrl, 6000);
+    const hits = sData?.query?.search || [];
+    for (const h of hits) {
+      if (!h?.title) continue;
+      const sum = await trySummary(h.title);
+      if (sum && (musicRe.test(sum.description) || musicRe.test(sum.extract.slice(0, 280)))) {
+        return sum;
+      }
+    }
+  } catch {}
+  return direct;
+}
+
+async function fetchArtistInfoAndRanking(rawArtist, rawTitle = '') {
+  const artist = String(rawArtist || '')
+    .replace(/\b(feat\.?|ft\.?|featuring|with)\s+.*$/i, '')
+    .replace(/\s*[,;/]\s*.*$/, '')
+    .trim();
+  if (!artist) throw new Error('Artist name is required');
+
+  const cacheKey = artist.toLowerCase();
+  let baseData = null;
+  const cached = artistInfoCache.get(cacheKey);
+  if (cached && Date.now() - cached.ts < 60 * 60 * 1000) {
+    baseData = cached.data;
+  } else {
+    const [wiki, itunesRaw] = await Promise.all([
+      fetchWikipediaArtistSummary(artist),
+      httpsGetJson(`https://itunes.apple.com/search?term=${encodeURIComponent(artist)}&entity=song&limit=40`, 7000).catch(() => ({ results: [] }))
+    ]);
+
+    const norm = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+    const aNorm = norm(artist);
+    const results = Array.isArray(itunesRaw?.results) ? itunesRaw.results : [];
+    const matching = results.filter((r) => {
+      const rn = norm(r.artistName);
+      return rn === aNorm || rn.includes(aNorm) || aNorm.includes(rn);
+    });
+    const pool = matching.length >= 3 ? matching : results;
+
+    const seenTitles = new Set();
+    const topSongs = [];
+    for (const r of pool) {
+      const tRaw = String(r.trackName || '').trim();
+      const tKey = norm(tRaw.replace(/\([^)]*\)|\[[^\]]*\]/g, ''));
+      if (!tKey || seenTitles.has(tKey)) continue;
+      seenTitles.add(tKey);
+      topSongs.push({
+        rank: topSongs.length + 1,
+        title: tRaw,
+        artist: String(r.artistName || artist).trim(),
+        album: String(r.collectionName || '').trim(),
+        year: String(r.releaseDate || '').slice(0, 4),
+        artwork: String(r.artworkUrl100 || ''),
+        previewUrl: String(r.previewUrl || '')
+      });
+      if (topSongs.length >= 25) break;
+    }
+
+    baseData = {
+      artist: topSongs[0]?.artist || wiki?.title || artist,
+      description: wiki?.description || '',
+      bio: wiki?.extract || '',
+      image: wiki?.image || topSongs[0]?.artwork?.replace('100x100', '300x300') || '',
+      wikiUrl: wiki?.wikiUrl || '',
+      topSongs
+    };
+
+    if (artistInfoCache.size >= 100) {
+      artistInfoCache.delete(artistInfoCache.keys().next().value);
+    }
+    artistInfoCache.set(cacheKey, { ts: Date.now(), data: baseData });
+  }
+
+  // Compute rank of the currently playing song (if provided)
+  let songRank = null;
+  if (rawTitle && baseData.topSongs.length) {
+    const cleanT = (s) =>
+      String(s || '')
+        .toLowerCase()
+        .replace(/\([^)]*\)|\[[^\]]*\]/g, '')
+        .replace(/[^a-z0-9]+/g, ' ')
+        .trim();
+    const target = cleanT(rawTitle);
+    const hit = baseData.topSongs.find((s) => {
+      const st = cleanT(s.title);
+      return st === target || (target.length >= 4 && (st.includes(target) || target.includes(st)));
+    });
+    if (hit) songRank = hit.rank;
+  }
+
+  return {
+    ...baseData,
+    queryTitle: String(rawTitle || '').trim(),
+    songRank,
+    totalRanked: baseData.topSongs.length
+  };
+}
+
 // --- Artist 30s Audio Preview Lookup (iTunes Search API) ---
 const artistPreviewCache = new Map();
 
@@ -3694,6 +3826,18 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { items: getRecentMusicDownloads(limit), storage: getMusicStorageStats() });
     } catch (err) {
       return sendJson(res, 500, { items: [], error: err.message });
+    }
+  }
+
+  // Band Bio (Wikipedia) + Top Songs Ranking (iTunes)
+  if (pathname === '/api/artist-info' && req.method === 'GET') {
+    try {
+      const artist = urlObj.searchParams.get('artist') || '';
+      const title = urlObj.searchParams.get('title') || '';
+      const data = await fetchArtistInfoAndRanking(artist, title);
+      return sendJson(res, 200, data);
+    } catch (err) {
+      return sendJson(res, 502, { topSongs: [], error: err.message });
     }
   }
 

@@ -4392,3 +4392,129 @@ svg {
     display: none !important;
   }
 }
+
+/* Top-Song Ranking Pill & Band Bio Modal */
+.bio-rank-pill {
+  background: rgba(234, 179, 8, 0.16);
+  color: #fde047;
+  border: 1px solid rgba(234, 179, 8, 0.42);
+  font-size: 11px;
+  font-weight: 800;
+  padding: 4px 8px;
+  border-radius: 999px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.15s ease;
+}
+.bio-rank-pill:hover {
+  background: rgba(234, 179, 8, 0.3);
+}
+.bio-rank-pill.is-ranked {
+  background: linear-gradient(135deg, rgba(245, 158, 11, 0.28), rgba(234, 179, 8, 0.22));
+  border-color: rgba(250, 204, 21, 0.65);
+  color: #fef08a;
+}
+.bio-modal-card {
+  width: min(680px, 94vw);
+  max-height: 85vh;
+  display: flex;
+  flex-direction: column;
+}
+.bio-modal-body {
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 10px;
+}
+.bio-rank-banner {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(234, 179, 8, 0.14);
+  border: 1px solid rgba(250, 204, 21, 0.4);
+  color: #fef08a;
+  font-size: 13px;
+}
+.bio-rank-banner.is-deep {
+  background: rgba(168, 85, 247, 0.14);
+  border-color: rgba(192, 132, 252, 0.35);
+  color: #e9d5ff;
+}
+.bio-hero {
+  display: flex;
+  gap: 14px;
+  align-items: flex-start;
+  padding: 12px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+.bio-hero-img {
+  width: 96px;
+  height: 96px;
+  border-radius: 12px;
+  object-fit: cover;
+  flex-shrink: 0;
+}
+.bio-text {
+  font-size: 13px;
+  line-height: 1.5;
+  color: #e2e8f0;
+}
+.bio-quick-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
+  align-items: center;
+}
+.bio-songs-hdr {
+  font-size: 14px;
+  font-weight: 800;
+  color: #fff;
+  margin-top: 2px;
+}
+.bio-songs-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.bio-song-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 11px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+}
+.bio-song-row.is-current {
+  background: rgba(234, 179, 8, 0.12);
+  border-color: rgba(250, 204, 21, 0.45);
+}
+.bio-song-rank {
+  width: 30px;
+  font-size: 13px;
+  font-weight: 800;
+  color: #fbbf24;
+  text-align: center;
+  flex-shrink: 0;
+}
+.bio-now-tag {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  background: rgba(250, 204, 21, 0.22);
+  color: #fef08a;
+}
+@media (max-width: 768px) {
+  .player-now .bio-rank-pill {
+    display: none !important;
+  }
+  .bio-hero {
+    flex-direction: column;
+  }
+}

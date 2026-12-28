@@ -197,6 +197,7 @@
         <button id="player-tour-btn" class="tour-pill-btn hidden" title="Look up this artist's upcoming tour dates &amp; cities">🎫 Tour</button>
         <button id="player-song-radio-btn" class="song-radio-pill hidden" title="Start AI Song Radio based on this track">✨ Radio</button>
         <button id="player-video-btn" class="video-pill-btn hidden" title="Watch official video or live performance on YouTube">▶ Video</button>
+        <button id="player-bio-btn" class="bio-rank-pill hidden" title="Band Bio &amp; Top Songs Ranking">🧠 Bio</button>
       </div>
 
       <div class="player-center">
@@ -329,6 +330,7 @@
       <button type="button" id="np-tour-btn" class="tour-pill-btn hidden" title="Look up this artist's upcoming tour dates &amp; cities">🎫 Tour</button>
       <button type="button" id="np-song-radio-btn" class="song-radio-pill hidden" title="Start AI Song Radio based on this track">✨ Radio</button>
       <button type="button" id="np-video-btn" class="video-pill-btn hidden" title="Watch official video or live performance on YouTube">▶ Video</button>
+      <button type="button" id="np-bio-btn" class="bio-rank-pill hidden" title="Band Bio &amp; Top Songs Ranking">🧠 Bio</button>
     </div>
     <div class="np-progress" id="np-progress-wrap">
       <input type="range" id="np-seek-bar" class="range-slider" min="0" max="100" value="0" />
@@ -612,7 +614,26 @@
     </div>
   </div>
 
-    <!-- Sleep Timer Modal -->
+      <!-- Band Bio & Top Songs Modal -->
+  <div id="artist-bio-modal" class="modal-backdrop hidden">
+    <div class="modal-card bio-modal-card">
+      <div class="modal-header">
+        <div>
+          <h2 id="bio-modal-title">Band Bio &amp; Top Songs</h2>
+          <div id="bio-modal-sub" style="font-size:12px;color:var(--text-secondary);margin-top:2px">Biography &amp; Top 25 popular tracks</div>
+        </div>
+        <button id="bio-modal-close" class="icon-btn" aria-label="Close">
+          <svg viewBox="0 0 24 24"><path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+        </button>
+      </div>
+      <div id="bio-preview-bar" class="band-preview-bar hidden"></div>
+      <div id="bio-modal-body" class="bio-modal-body">
+        <div class="radio-dir-empty">Loading band biography &amp; top songs…</div>
+      </div>
+    </div>
+  </div>
+
+<!-- Sleep Timer Modal -->
   <div id="sleep-timer-modal" class="modal-backdrop hidden">
     <div class="modal-card sleep-modal-card">
       <div class="modal-header">
