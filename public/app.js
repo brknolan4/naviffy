@@ -105,6 +105,7 @@
   const DEFAULT_SETTINGS = {
     maxBitRate: '0', // '0' = Original / Lossless
     crossfadeSec: 0,
+    autoDj: false,
     syncIntervalSec: 10,
     radioMetaIntervalSec: 12,
     showQuickPicks: true,
@@ -1628,6 +1629,54 @@
     }
     if (state.queueIndex + 1 < state.queue.length) {
       playSongAt(state.queueIndex + 1);
+    } else if (state.settings?.autoDj) {
+      extendQueueWithAutoDj();
+    }
+  }
+
+  let autoDjFetching = false;
+  async function extendQueueWithAutoDj() {
+    if (autoDjFetching) return;
+    const cur = state.currentItem?.type === 'song' ? state.currentItem : state.queue[state.queueIndex];
+    if (!cur?.id) return;
+    autoDjFetching = true;
+    try {
+      let candidates = [];
+      try {
+        const sim = await api('getSimilarSongs2', { id: cur.id, count: 14 });
+        candidates = sim?.similarSongs2?.song || [];
+      } catch {}
+      if (candidates.length < 4 && cur.genre) {
+        try {
+          const rndG = await api('getRandomSongs', { size: 12, genre: cur.genre });
+          candidates = candidates.concat(rndG?.randomSongs?.song || []);
+        } catch {}
+      }
+      if (candidates.length < 4) {
+        try {
+          const rnd = await api('getRandomSongs', { size: 12 });
+          candidates = candidates.concat(rnd?.randomSongs?.song || []);
+        } catch {}
+      }
+      const existingIds = new Set(state.queue.map((s) => s.id));
+      const fresh = [];
+      for (const s of candidates) {
+        if (!s?.id || existingIds.has(s.id)) continue;
+        existingIds.add(s.id);
+        fresh.push(s);
+        if (fresh.length >= 10) break;
+      }
+      if (fresh.length) {
+        const nextIdx = state.queue.length;
+        state.queue = state.queue.concat(fresh);
+        playSongAt(nextIdx);
+        showToast(`∞ Auto-DJ added ${fresh.length} matching tracks`);
+        if (state.view === 'queue') renderQueue();
+      }
+    } catch {
+      // ignore
+    } finally {
+      autoDjFetching = false;
     }
   }
 
@@ -1692,6 +1741,8 @@
       $('np-tour-btn')?.classList.add('hidden');
       $('player-song-radio-btn')?.classList.add('hidden');
       $('np-song-radio-btn')?.classList.add('hidden');
+      $('player-video-btn')?.classList.add('hidden');
+      $('np-video-btn')?.classList.add('hidden');
       $('np-radio-bar')?.classList.add('hidden');
       $('player-speed-btn').classList.add('hidden');
       $('np-speed-btn').classList.add('hidden');
@@ -1993,6 +2044,30 @@
     if (state.currentItem?.type === 'song') startSongRadio(state.currentItem);
   });
 
+  // --- 1-Click Watch Live / Music Video on YouTube ---
+  function openCurrentTrackVideo() {
+    let artist = '';
+    let title = '';
+    if (state.currentItem?.type === 'radio' && state.radioNowPlaying?.title) {
+      artist = state.radioNowPlaying.artist || '';
+      title = state.radioNowPlaying.title || '';
+    } else if (state.currentItem?.type === 'song' && state.currentItem?.title) {
+      artist = state.currentItem.artist || '';
+      title = state.currentItem.title || '';
+    }
+    if (!title) return;
+    if (!audio.paused) audio.pause();
+    const q = [artist, title].filter(Boolean).join(' ').trim();
+    window.open(`https://www.youtube.com/results?search_query=${encodeURIComponent(q)}`, '_blank', 'noopener');
+  }
+  $('player-video-btn')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    openCurrentTrackVideo();
+  });
+  $('np-video-btn')?.addEventListener('click', () => {
+    openCurrentTrackVideo();
+  });
+
   function updateNowPlayingTourBtns(isRadio, radioMeta) {
     const artist = isRadio ? String(radioMeta?.artist || '').trim() : (state.currentItem?.type === 'song' ? String(state.currentItem.artist || '').trim() : '');
     const show = Boolean(artist && artist.toLowerCase() !== 'unknown artist');
@@ -2004,6 +2079,9 @@
     const showSongRadio = Boolean(!isRadio && state.currentItem?.type === 'song' && state.currentItem?.title);
     $('player-song-radio-btn')?.classList.toggle('hidden', !showSongRadio);
     $('np-song-radio-btn')?.classList.toggle('hidden', !showSongRadio);
+    const showVideo = Boolean((isRadio && radioMeta?.title) || (!isRadio && state.currentItem?.type === 'song' && state.currentItem?.title));
+    $('player-video-btn')?.classList.toggle('hidden', !showVideo);
+    $('np-video-btn')?.classList.toggle('hidden', !showVideo);
   }
 
   function formatTourDateBadge(isoDate) {
@@ -6567,6 +6645,7 @@
       <div class="queue-header-bar">
         <div class="section-header" style="margin:0"><h2>Up Next <span style="font-size:14px;font-weight:500;color:var(--text-secondary)">• ${state.queue.length} track${state.queue.length === 1 ? '' : 's'}</span></h2></div>
         <div class="queue-header-actions">
+          <button type="button" id="queue-autodj-btn" class="autodj-toggle-btn ${state.settings?.autoDj ? 'active' : ''}" title="Automatically add similar songs from your library when the queue ends">∞ Auto-DJ: ${state.settings?.autoDj ? 'ON' : 'OFF'}</button>
           <button type="button" id="queue-save-pl-btn" class="btn-primary" style="padding:8px 14px;font-size:12px">+ Save as Playlist</button>
           <button type="button" id="queue-clear-btn" class="btn-secondary" style="padding:8px 14px;font-size:12px">Clear Queue</button>
         </div>
@@ -6574,6 +6653,12 @@
       <div class="track-list" id="queue-track-list"></div>
     `;
 
+    $('queue-autodj-btn')?.addEventListener('click', () => {
+      const next = !state.settings?.autoDj;
+      saveSettings({ autoDj: next });
+      showToast(next ? '∞ Endless Auto-DJ enabled' : 'Auto-DJ turned off');
+      renderQueue();
+    });
     $('queue-save-pl-btn').addEventListener('click', () => {
       const ids = state.queue.map((s) => s.id).filter(Boolean);
       if (ids.length) openAddToPlaylistModal(ids, `Queue (${ids.length} tracks)`);
