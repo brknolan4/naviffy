@@ -277,6 +277,9 @@
       <span id="np-context" class="np-context">NOW PLAYING</span>
       <div style="display:flex;align-items:center;gap:4px">
         <button id="np-speed-btn" class="slsk-pill-btn hidden" title="Playback Speed">1.0x</button>
+        <button id="np-bookmark-btn" class="icon-btn hidden" title="Bookmark Current Timestamp" aria-label="Add Bookmark">
+          <svg viewBox="0 0 24 24"><path d="M17 3H7c-1.1 0-2 .9-2 2v16l7-3 7 3V5c0-1.1-.9-2-2-2zm0 15l-5-2.18L7 18V5h10v13z"/></svg>
+        </button>
         <button id="np-offline-btn" class="icon-btn hidden" title="Save Currently Playing Offline" aria-label="Save Offline">
           <svg viewBox="0 0 24 24"><path d="M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z"/></svg>
         </button>
@@ -748,6 +751,19 @@
         <div class="eq-band"><span class="eq-val" id="eq-val-2">0 dB</span><input type="range" class="eq-range" data-band="2" min="-12" max="12" step="1" value="0" /><span class="eq-freq">910 Hz</span></div>
         <div class="eq-band"><span class="eq-val" id="eq-val-3">0 dB</span><input type="range" class="eq-range" data-band="3" min="-12" max="12" step="1" value="0" /><span class="eq-freq">3.6 kHz</span></div>
         <div class="eq-band"><span class="eq-val" id="eq-val-4">0 dB</span><input type="range" class="eq-range" data-band="4" min="-12" max="12" step="1" value="0" /><span class="eq-freq">14 kHz</span></div>
+      </div>
+      <div class="eq-voice-box">
+        <div class="eq-voice-row">
+          <div>
+            <div class="settings-label">Voice Boost &amp; Loudness Leveler</div>
+            <div class="settings-desc" id="eq-voice-status">Dynamic compressor + rumble filter for quiet audiobooks &amp; uneven podcasts</div>
+          </div>
+          <button type="button" id="eq-voice-toggle" class="eq-toggle-btn" aria-pressed="false">Off</button>
+        </div>
+        <label class="eq-auto-label">
+          <input type="checkbox" id="eq-voice-auto" />
+          <span>Auto-enable automatically for Podcasts &amp; Audiobooks (keeps Music untouched)</span>
+        </label>
       </div>
     </div>
   </div>

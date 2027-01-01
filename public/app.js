@@ -9,6 +9,7 @@
   const OFFLINE_SONGS_KEY = 'naviffy_offline_songs_v1';
   const OFFLINE_AUDIO_CACHE = 'naviffy-offline-audio-v1';
   const STATS_KEY = 'naviffy_stats_v1';
+  const PODCAST_QUEUE_KEY = 'naviffy_podcast_queue_v1';
 
   function loadStats() {
     try {
@@ -17,12 +18,26 @@
         musicSec: Number(s.musicSec || 0),
         radioSec: Number(s.radioSec || 0),
         podcastSec: Number(s.podcastSec || 0),
+        audiobookSec: Number(s.audiobookSec || 0),
         soulseekDownloads: Number(s.soulseekDownloads || 0),
         radioByStation: s.radioByStation && typeof s.radioByStation === 'object' ? s.radioByStation : {}
       };
     } catch {
-      return { musicSec: 0, radioSec: 0, podcastSec: 0, soulseekDownloads: 0, radioByStation: {} };
+      return { musicSec: 0, radioSec: 0, podcastSec: 0, audiobookSec: 0, soulseekDownloads: 0, radioByStation: {} };
     }
+  }
+
+  function loadPodcastQueue() {
+    try {
+      const arr = JSON.parse(localStorage.getItem(PODCAST_QUEUE_KEY) || '[]');
+      return Array.isArray(arr) ? arr : [];
+    } catch {
+      return [];
+    }
+  }
+
+  function savePodcastQueue() {
+    localStorage.setItem(PODCAST_QUEUE_KEY, JSON.stringify(state.podcastQueue));
   }
 
   function saveStats() {
@@ -59,12 +74,17 @@
     try {
       const saved = JSON.parse(localStorage.getItem(EQ_KEY) || '{}');
       if (Array.isArray(saved.bands) && saved.bands.length === 5) {
-        return { preset: saved.preset || 'custom', bands: saved.bands.map(Number) };
+        return {
+          preset: saved.preset || 'custom',
+          bands: saved.bands.map(Number),
+          voiceBoost: Boolean(saved.voiceBoost),
+          voiceBoostAuto: Boolean(saved.voiceBoostAuto)
+        };
       }
     } catch {
       // ignore
     }
-    return { preset: 'flat', bands: [0, 0, 0, 0, 0] };
+    return { preset: 'flat', bands: [0, 0, 0, 0, 0], voiceBoost: false, voiceBoostAuto: false };
   }
 
   function loadOfflineSongs() {
@@ -318,6 +338,9 @@
     eq: loadEqState(),
     audioCtx: null,
     eqFilters: [],
+    eqHighpass: null,
+    eqCompressor: null,
+    eqMakeupGain: null,
     lyricsOpen: false,
     lyricsKey: '',
     syncedLines: [],
@@ -325,8 +348,13 @@
     slskPollTimer: null,
     podcasts: [],
     podcastProgress: {},
+    podcastTab: 'latest',
+    podcastInboxFilter: 'unplayed',
+    podcastLatestCache: null,
+    podcastQueue: loadPodcastQueue(),
     absLibrary: [],
     absProgress: {},
+    audiobookBookmarks: [],
     podcastSpeed: Number(loadSettings().podcastSpeed || 1),
     lastPodSyncAt: 0,
     stats: loadStats(),
@@ -1715,10 +1743,15 @@
     }
   }
 
+  function isCurrentItemAudiobook(item = state.currentItem) {
+    return Boolean(item && (item.absItemId || String(item.showId || '').startsWith('lv-')));
+  }
+
   function updatePlayerUI() {
     const item = state.currentItem;
     const isRadio = item?.type === 'radio';
     const isPodcast = item?.type === 'podcast';
+    const isBook = isCurrentItemAudiobook(item);
     const playing = !audio.paused && Boolean(item);
     state.isPlaying = playing;
 
@@ -1748,6 +1781,7 @@
       $('np-radio-bar')?.classList.add('hidden');
       $('player-speed-btn').classList.add('hidden');
       $('np-speed-btn').classList.add('hidden');
+      $('np-bookmark-btn')?.classList.add('hidden');
       $('player-title').textContent = 'Not Playing';
       $('player-subtitle').textContent = 'Select a song, podcast, or radio station';
       $('player-art').classList.add('hidden');
@@ -1769,7 +1803,7 @@
             ? 'PLAYING LIVE'
             : 'LIVE RADIO (PAUSED)'
       : isPodcast
-        ? `${item.showTitle || 'Podcast'}`
+        ? `${item.showTitle || (isBook ? 'Audiobook' : 'Podcast')}`
         : `${item.artist || 'Unknown Artist'}${item.album ? ' • ' + item.album : ''}`;
 
     $('player-bar').classList.toggle('is-live', isRadio && playing);
@@ -1785,6 +1819,7 @@
     updateRadioTimeshiftUI();
     $('player-speed-btn').classList.toggle('hidden', !isPodcast);
     $('np-speed-btn').classList.toggle('hidden', !isPodcast);
+    $('np-bookmark-btn')?.classList.toggle('hidden', !isBook);
     if (isPodcast) {
       const spd = `${Number(state.podcastSpeed || 1)}x`;
       $('player-speed-btn').textContent = spd;
@@ -1796,9 +1831,13 @@
     $('np-subtitle').textContent = isRadio && radioMeta?.artist ? radioMeta.artist : subtitle;
     $('np-context').textContent = isRadio
       ? `${playing ? '● LIVE' : 'LIVE RADIO'} • ${item.name.toUpperCase()}`
-      : isPodcast
-        ? `PODCAST • ${(item.showTitle || '').toUpperCase()}`
-        : (item.album || 'NOW PLAYING').toUpperCase();
+      : isBook
+        ? `AUDIOBOOK • ${(item.showTitle || '').toUpperCase()}`
+        : isPodcast
+          ? `PODCAST • ${(item.showTitle || '').toUpperCase()}`
+          : (item.album || 'NOW PLAYING').toUpperCase();
+
+    syncVoiceBoostForPlayback();
 
     const art = isRadio
       ? (radioMeta?.artworkUrl || item.artworkUrl || '')
@@ -1930,7 +1969,17 @@
 
   audio.addEventListener('ended', () => {
     if (state.currentItem?.type === 'podcast') {
+      if (state.currentItem.absItemId) {
+        const dur = audio.duration || state.currentItem.duration || 0;
+        syncAbsBookProgress(state.currentItem, dur, dur, true);
+        showToast('Audiobook track finished');
+        return;
+      }
       syncCurrentPodcastProgress(true);
+      if (state.podcastQueue.length > 0) {
+        playNextPodcastFromQueue();
+        return;
+      }
       showToast('Episode finished');
       return;
     }
@@ -3367,7 +3416,35 @@
     }
   });
 
-  // --- 5-Band Web Audio Equalizer ---
+  // --- 5-Band Web Audio Equalizer + Voice Boost / Dynamic Compressor ---
+  function isVoiceBoostEffective() {
+    if (state.eq.voiceBoost) return true;
+    if (state.eq.voiceBoostAuto && state.currentItem?.type === 'podcast') return true;
+    return false;
+  }
+
+  function applyVoiceBoostNodes() {
+    if (!state.audioCtx || !state.eqHighpass || !state.eqCompressor || !state.eqMakeupGain) return;
+    const on = isVoiceBoostEffective();
+    const now = state.audioCtx.currentTime;
+    state.eqHighpass.frequency.setTargetAtTime(on ? 95 : 20, now, 0.04);
+    state.eqCompressor.threshold.setTargetAtTime(on ? -24 : 0, now, 0.04);
+    state.eqCompressor.knee.setTargetAtTime(on ? 18 : 0, now, 0.04);
+    state.eqCompressor.ratio.setTargetAtTime(on ? 4.5 : 1, now, 0.04);
+    state.eqCompressor.attack.setTargetAtTime(0.005, now, 0.04);
+    state.eqCompressor.release.setTargetAtTime(0.18, now, 0.04);
+    state.eqMakeupGain.gain.setTargetAtTime(on ? 1.38 : 1.0, now, 0.04);
+  }
+
+  function syncVoiceBoostForPlayback() {
+    const active = isVoiceBoostEffective();
+    if (active || state.audioCtx) {
+      ensureAudioEqGraph();
+      applyVoiceBoostNodes();
+    }
+    renderEqModalState();
+  }
+
   function ensureAudioEqGraph() {
     if (state.audioCtx) {
       if (state.audioCtx.state === 'suspended') state.audioCtx.resume().catch(() => {});
@@ -3386,16 +3463,32 @@
         f.gain.value = state.eq.bands[i] || 0;
         return f;
       });
+      const highpass = ctx.createBiquadFilter();
+      highpass.type = 'highpass';
+      highpass.frequency.value = 20;
+      highpass.Q.value = 0.7;
+
+      const compressor = ctx.createDynamicsCompressor();
+      const makeupGain = ctx.createGain();
+      makeupGain.gain.value = 1.0;
+
       source.connect(filters[0]);
       for (let i = 0; i < filters.length - 1; i++) filters[i].connect(filters[i + 1]);
       const analyser = ctx.createAnalyser();
       analyser.fftSize = 128;
       analyser.smoothingTimeConstant = 0.82;
-      filters[filters.length - 1].connect(analyser);
+      filters[filters.length - 1].connect(highpass);
+      highpass.connect(compressor);
+      compressor.connect(makeupGain);
+      makeupGain.connect(analyser);
       analyser.connect(ctx.destination);
       state.audioCtx = ctx;
       state.eqFilters = filters;
+      state.eqHighpass = highpass;
+      state.eqCompressor = compressor;
+      state.eqMakeupGain = makeupGain;
       state.analyser = analyser;
+      applyVoiceBoostNodes();
     } catch {
       // ignore if browser restricts Web Audio on this stream
     }
@@ -3595,23 +3688,34 @@
     showToast(next ? 'Visualizer On' : 'Visualizer Off');
   });
 
-  function applyEqBands(bands, preset = 'custom') {
-    state.eq = { preset, bands: bands.slice() };
+  function saveEqState() {
     localStorage.setItem(EQ_KEY, JSON.stringify(state.eq));
+  }
+
+  function applyEqBands(bands, preset = 'custom') {
+    state.eq = {
+      ...state.eq,
+      preset,
+      bands: bands.slice()
+    };
+    saveEqState();
     const isNonFlat = bands.some((b) => b !== 0);
-    if (isNonFlat || state.audioCtx) {
+    if (isNonFlat || isVoiceBoostEffective() || state.audioCtx) {
       ensureAudioEqGraph();
       state.eqFilters.forEach((f, i) => {
         f.gain.value = bands[i] || 0;
       });
+      applyVoiceBoostNodes();
     }
     renderEqModalState();
   }
 
   function renderEqModalState() {
     const isNonFlat = state.eq.bands.some((b) => b !== 0);
-    $('btn-eq')?.classList.toggle('active', isNonFlat);
-    $('np-eq-btn')?.classList.toggle('active', isNonFlat);
+    const voiceEffective = isVoiceBoostEffective();
+    const anyActive = isNonFlat || voiceEffective;
+    $('btn-eq')?.classList.toggle('active', anyActive);
+    $('np-eq-btn')?.classList.toggle('active', anyActive);
     document.querySelectorAll('#eq-presets .genre-chip').forEach((c) => {
       c.classList.toggle('active', c.dataset.preset === state.eq.preset);
     });
@@ -3622,7 +3726,39 @@
       const lbl = $(`eq-val-${idx}`);
       if (lbl) lbl.textContent = `${v > 0 ? '+' : ''}${v} dB`;
     });
+    const vBtn = $('eq-voice-toggle');
+    if (vBtn) {
+      vBtn.classList.toggle('active', voiceEffective);
+      vBtn.setAttribute('aria-pressed', String(voiceEffective));
+      vBtn.textContent = state.eq.voiceBoost ? 'On' : voiceEffective ? 'Auto On' : 'Off';
+    }
+    const vAuto = $('eq-voice-auto');
+    if (vAuto) vAuto.checked = Boolean(state.eq.voiceBoostAuto);
+    const vStatus = $('eq-voice-status');
+    if (vStatus) {
+      vStatus.textContent = voiceEffective
+        ? 'Active — evening out quiet voices & taming loud peaks (+2.8 dB makeup)'
+        : 'Dynamic compressor + rumble filter for quiet audiobooks & uneven podcasts';
+    }
   }
+
+  $('eq-voice-toggle')?.addEventListener('click', () => {
+    state.eq.voiceBoost = !state.eq.voiceBoost;
+    saveEqState();
+    syncVoiceBoostForPlayback();
+    showToast(state.eq.voiceBoost ? 'Voice Boost enabled' : 'Voice Boost disabled');
+  });
+
+  $('eq-voice-auto')?.addEventListener('change', (e) => {
+    state.eq.voiceBoostAuto = Boolean(e.target.checked);
+    saveEqState();
+    syncVoiceBoostForPlayback();
+    showToast(
+      state.eq.voiceBoostAuto
+        ? 'Voice Boost will auto-enable for Podcasts & Audiobooks'
+        : 'Voice Boost auto-mode off'
+    );
+  });
 
   function openEqModal() {
     renderEqModalState();
@@ -7160,13 +7296,18 @@
   $('player-speed-btn').addEventListener('click', (e) => { e.stopPropagation(); cyclePodcastSpeed(); });
   $('np-speed-btn').addEventListener('click', cyclePodcastSpeed);
 
-  function playPodcastEpisode(ep, show) {
+  function playPodcastEpisode(ep, show, overrideSeekSec = null) {
     stopRadioMetadataPolling();
     state.radioNowPlaying = null;
     destroyHls();
 
     const saved = state.podcastProgress[ep.guid];
-    const resumeAt = saved && !saved.completed && saved.position > 5 ? saved.position : 0;
+    const resumeAt =
+      overrideSeekSec !== null && Number.isFinite(Number(overrideSeekSec))
+        ? Math.max(0, Number(overrideSeekSec))
+        : saved && !saved.completed && saved.position > 5
+        ? saved.position
+        : 0;
 
     state.currentItem = {
       type: 'podcast',
@@ -7196,6 +7337,60 @@
     audio.play().catch((err) => showToast(`Podcast playback error: ${err.message}`));
     updatePlayerUI();
     updateMediaSession();
+  }
+
+  function addEpisodeToPodcastQueue(ep, show) {
+    if (!ep?.guid || !ep?.audioUrl) return;
+    const exists = state.podcastQueue.some((q) => q.guid === ep.guid);
+    if (exists) {
+      showToast('Already in Up Next');
+      return;
+    }
+    state.podcastQueue.push({
+      guid: ep.guid,
+      title: ep.title || ep.episodeTitle || 'Episode',
+      audioUrl: ep.audioUrl,
+      duration: Number(ep.duration || 0),
+      description: ep.description || '',
+      artworkUrl: ep.artworkUrl || show?.artworkUrl || '',
+      showId: show?.id || ep.showId || '',
+      showTitle: show?.title || ep.showTitle || 'Podcast',
+      feedUrl: show?.feedUrl || ep.feedUrl || '',
+      pubDate: ep.pubDate || ''
+    });
+    savePodcastQueue();
+    showToast(`Added "${ep.title || ep.episodeTitle}" to Up Next`);
+  }
+
+  function removePodcastQueueAt(idx) {
+    if (idx < 0 || idx >= state.podcastQueue.length) return;
+    state.podcastQueue.splice(idx, 1);
+    savePodcastQueue();
+  }
+
+  function movePodcastQueue(idx, delta) {
+    const nextIdx = idx + delta;
+    if (nextIdx < 0 || nextIdx >= state.podcastQueue.length) return;
+    const [item] = state.podcastQueue.splice(idx, 1);
+    state.podcastQueue.splice(nextIdx, 0, item);
+    savePodcastQueue();
+  }
+
+  function playNextPodcastFromQueue() {
+    if (!state.podcastQueue.length) return false;
+    const next = state.podcastQueue.shift();
+    savePodcastQueue();
+    playPodcastEpisode(next, {
+      id: next.showId,
+      title: next.showTitle,
+      feedUrl: next.feedUrl,
+      artworkUrl: next.artworkUrl
+    });
+    showToast(`Up Next: ${next.title}`);
+    if (state.view === 'podcasts' && state.podcastTab === 'queue') {
+      renderPodcasts();
+    }
+    return true;
   }
 
   function createContinuePodcastCard(prog, showBadge = false) {
@@ -7283,13 +7478,24 @@
     const vc = $('view-container');
     await loadPodcastState();
 
+    const tab = state.podcastTab || 'latest';
+    const queueCount = state.podcastQueue.length;
+
     vc.innerHTML = `
       <div class="section-header">
-        <h2>Your Podcasts</h2>
+        <h2>Podcasts</h2>
         <button id="open-add-podcast" class="btn-primary" style="padding:9px 16px;font-size:13px">+ Add Podcast</button>
       </div>
       <div id="pod-continue-wrap"></div>
-      <div id="pod-subs-wrap"></div>
+      <div class="pod-view-bar">
+        <div class="pod-view-tabs">
+          <button type="button" class="pod-view-tab${tab === 'latest' ? ' active' : ''}" data-pod-tab="latest">Latest Episodes</button>
+          <button type="button" class="pod-view-tab${tab === 'shows' ? ' active' : ''}" data-pod-tab="shows">Your Shows (${state.podcasts.length})</button>
+          <button type="button" class="pod-view-tab${tab === 'queue' ? ' active' : ''}" data-pod-tab="queue">Up Next${queueCount ? ` (${queueCount})` : ''}</button>
+        </div>
+        <div id="pod-tab-controls" class="pod-inbox-controls"></div>
+      </div>
+      <div id="pod-main-wrap"></div>
     `;
 
     $('open-add-podcast').addEventListener('click', () => {
@@ -7297,6 +7503,13 @@
       setPodcastModalTab('search');
       $('podcast-modal').classList.remove('hidden');
       setTimeout(() => $('pod-search-input')?.focus(), 40);
+    });
+
+    vc.querySelectorAll('[data-pod-tab]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.podcastTab = btn.dataset.podTab;
+        renderPodcasts();
+      });
     });
 
     const inProg = getInProgressPodcasts().slice(0, 6);
@@ -7307,9 +7520,82 @@
       inProg.forEach((p) => grid.appendChild(createContinuePodcastCard(p)));
     }
 
-    const sw = $('pod-subs-wrap');
+    const mw = $('pod-main-wrap');
+    const ctrl = $('pod-tab-controls');
+
+    if (tab === 'queue') {
+      if (state.podcastQueue.length) {
+        ctrl.innerHTML = `
+          <button type="button" id="pod-queue-play-btn" class="btn-primary" style="padding:7px 14px;font-size:12px">Play Up Next</button>
+          <button type="button" id="pod-queue-clear-btn" class="btn-ghost-sm">Clear Queue</button>
+        `;
+        $('pod-queue-play-btn').addEventListener('click', () => playNextPodcastFromQueue());
+        $('pod-queue-clear-btn').addEventListener('click', () => {
+          state.podcastQueue = [];
+          savePodcastQueue();
+          showToast('Cleared Up Next queue');
+          renderPodcasts();
+        });
+      }
+      if (!state.podcastQueue.length) {
+        mw.innerHTML = `
+          <div class="empty-state">
+            <h3>Up Next is empty</h3>
+            <p>Tap <strong>+ Next</strong> on any episode in <strong>Latest Episodes</strong> or a podcast page to build a hands-free listening queue.</p>
+          </div>
+        `;
+        return;
+      }
+      mw.innerHTML = '<div class="episode-list" id="pod-queue-list"></div>';
+      const list = $('pod-queue-list');
+      state.podcastQueue.forEach((ep, idx) => {
+        const row = document.createElement('div');
+        row.className = 'episode-row episode-row-inbox';
+        const durStr = ep.duration ? formatTime(ep.duration) : '';
+        row.innerHTML = `
+          <img class="pod-inbox-art" src="${escapeHtml(ep.artworkUrl || '/icon.svg')}" alt="" />
+          <div class="episode-info">
+            <div class="pod-inbox-show">${escapeHtml(ep.showTitle || 'Podcast')}</div>
+            <div class="episode-title">${escapeHtml(ep.title)}</div>
+            <div class="episode-meta"><span>#${idx + 1} in Up Next</span>${durStr ? `<span>${durStr}</span>` : ''}</div>
+          </div>
+          <div class="episode-actions">
+            <button type="button" class="btn-primary pq-play" style="padding:7px 12px;font-size:12px">Play</button>
+            <button type="button" class="copy-btn pq-up" title="Move up"${idx === 0 ? ' disabled' : ''}>↑</button>
+            <button type="button" class="copy-btn pq-down" title="Move down"${idx === state.podcastQueue.length - 1 ? ' disabled' : ''}>↓</button>
+            <button type="button" class="copy-btn pq-del" title="Remove">✕</button>
+          </div>
+        `;
+        row.querySelector('.pq-play').addEventListener('click', () => {
+          const [picked] = state.podcastQueue.splice(idx, 1);
+          savePodcastQueue();
+          playPodcastEpisode(picked, {
+            id: picked.showId,
+            title: picked.showTitle,
+            feedUrl: picked.feedUrl,
+            artworkUrl: picked.artworkUrl
+          });
+          renderPodcasts();
+        });
+        row.querySelector('.pq-up').addEventListener('click', () => {
+          movePodcastQueue(idx, -1);
+          renderPodcasts();
+        });
+        row.querySelector('.pq-down').addEventListener('click', () => {
+          movePodcastQueue(idx, 1);
+          renderPodcasts();
+        });
+        row.querySelector('.pq-del').addEventListener('click', () => {
+          removePodcastQueueAt(idx);
+          renderPodcasts();
+        });
+        list.appendChild(row);
+      });
+      return;
+    }
+
     if (!state.podcasts.length) {
-      sw.innerHTML = `
+      mw.innerHTML = `
         <div class="empty-state">
           <h3>No podcasts yet</h3>
           <p>Tap <strong>+ Add Podcast</strong> to search millions of shows or paste an RSS feed URL.</p>
@@ -7318,20 +7604,157 @@
       return;
     }
 
-    sw.innerHTML = '<div class="card-grid"></div>';
-    const grid = sw.querySelector('.card-grid');
-    state.podcasts.forEach((show) => {
-      const card = document.createElement('div');
-      card.className = 'media-card';
-      card.innerHTML = `
-        <div class="media-card-art-wrap">
-          <img class="media-card-art" src="${escapeHtml(show.artworkUrl || '/icon.svg')}" loading="lazy" alt="" />
+    if (tab === 'shows') {
+      mw.innerHTML = '<div class="card-grid"></div>';
+      const grid = mw.querySelector('.card-grid');
+      state.podcasts.forEach((show) => {
+        const card = document.createElement('div');
+        card.className = 'media-card';
+        card.innerHTML = `
+          <div class="media-card-art-wrap">
+            <img class="media-card-art" src="${escapeHtml(show.artworkUrl || '/icon.svg')}" loading="lazy" alt="" />
+          </div>
+          <div class="media-card-title">${escapeHtml(show.title)}</div>
+          <div class="media-card-sub">${escapeHtml(show.author || show.genre || 'Podcast')}</div>
+        `;
+        card.addEventListener('click', () => navigate('podcast', { id: show.id }));
+        grid.appendChild(card);
+      });
+      return;
+    }
+
+    // Latest Episodes Inbox tab
+    const filter = state.podcastInboxFilter || 'unplayed';
+    ctrl.innerHTML = `
+      <button type="button" class="genre-chip${filter === 'unplayed' ? ' active' : ''}" data-inbox-filter="unplayed">Unplayed</button>
+      <button type="button" class="genre-chip${filter === 'all' ? ' active' : ''}" data-inbox-filter="all">All</button>
+      <button type="button" id="pod-inbox-refresh" class="btn-ghost-sm">↻ Refresh</button>
+    `;
+
+    ctrl.querySelectorAll('[data-inbox-filter]').forEach((chip) => {
+      chip.addEventListener('click', () => {
+        state.podcastInboxFilter = chip.dataset.inboxFilter;
+        renderPodcasts();
+      });
+    });
+
+    const loadInbox = async (force = false) => {
+      if (!force && state.podcastLatestCache && Date.now() - state.podcastLatestCache.ts < 5 * 60 * 1000) {
+        renderPodcastLatestList(mw, state.podcastLatestCache.episodes);
+        return;
+      }
+      mw.innerHTML = '<p style="color:var(--text-secondary)">Fetching latest episodes across your shows...</p>';
+      try {
+        const data = await fetch(`/api/podcasts/latest?limit=60&force=${force ? '1' : '0'}`, {
+          headers: userApiHeaders()
+        }).then((r) => r.json());
+        const episodes = Array.isArray(data.episodes) ? data.episodes : [];
+        state.podcastLatestCache = { ts: Date.now(), episodes };
+        if (state.view === 'podcasts' && state.podcastTab === 'latest') {
+          renderPodcastLatestList(mw, episodes);
+        }
+      } catch (err) {
+        mw.innerHTML = `<div class="empty-state"><h3>Couldn't load latest episodes</h3><p>${escapeHtml(err.message)}</p></div>`;
+      }
+    };
+
+    $('pod-inbox-refresh').addEventListener('click', () => loadInbox(true));
+    loadInbox(false);
+  }
+
+  function renderPodcastLatestList(container, allEpisodes) {
+    const filter = state.podcastInboxFilter || 'unplayed';
+    const filtered = allEpisodes.filter((ep) => {
+      const prog = state.podcastProgress[ep.guid];
+      if (filter === 'unplayed') return !prog?.completed;
+      return true;
+    });
+
+    if (!filtered.length) {
+      container.innerHTML = `
+        <div class="empty-state">
+          <h3>${filter === 'unplayed' ? 'All caught up!' : 'No episodes found'}</h3>
+          <p>${filter === 'unplayed' ? 'Switch to <strong>All</strong> or tap <strong>↻ Refresh</strong> to check for new releases.' : 'Try refreshing your subscribed feeds.'}</p>
         </div>
-        <div class="media-card-title">${escapeHtml(show.title)}</div>
-        <div class="media-card-sub">${escapeHtml(show.author || show.genre || 'Podcast')}</div>
       `;
-      card.addEventListener('click', () => navigate('podcast', { id: show.id }));
-      grid.appendChild(card);
+      return;
+    }
+
+    container.innerHTML = '<div class="episode-list" id="pod-latest-list"></div>';
+    const list = container.querySelector('#pod-latest-list');
+    filtered.forEach((ep) => {
+      const prog = state.podcastProgress[ep.guid];
+      const isActive = state.currentItem?.type === 'podcast' && state.currentItem.guid === ep.guid;
+      const pct = prog && prog.duration > 0 ? Math.min(100, Math.round((prog.position / prog.duration) * 100)) : 0;
+      const dateStr = ep.pubDate ? new Date(ep.pubDate).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' }) : '';
+      const durStr = ep.duration ? formatTime(ep.duration) : '';
+      const isCached = Boolean(state.offlineSongs[`pod:${ep.guid}`]);
+      const isQueued = state.podcastQueue.some((q) => q.guid === ep.guid);
+      const showObj = { id: ep.showId, title: ep.showTitle, feedUrl: ep.feedUrl, artworkUrl: ep.artworkUrl };
+
+      const row = document.createElement('div');
+      row.className = `episode-row episode-row-inbox${isActive ? ' active' : ''}`;
+      row.innerHTML = `
+        <img class="pod-inbox-art" src="${escapeHtml(ep.artworkUrl || '/icon.svg')}" loading="lazy" alt="" />
+        <div class="episode-info">
+          <div class="pod-inbox-show">${escapeHtml(ep.showTitle || 'Podcast')}</div>
+          <div class="episode-title">${escapeHtml(ep.title)}</div>
+          <div class="episode-meta">
+            ${dateStr ? `<span>${escapeHtml(dateStr)}</span>` : ''}
+            ${durStr ? `<span>${durStr}</span>` : ''}
+            ${prog?.completed ? '<span class="played-pill">Played ✓</span>' : prog?.position > 5 ? `<span class="played-pill">${formatTime(prog.position)} played</span>` : ''}
+            ${isCached ? '<span class="offline-badge">Offline ✓</span>' : ''}
+          </div>
+          ${pct > 0 && !prog?.completed ? `<div class="pod-progress-track" style="max-width:260px"><div class="pod-progress-fill" style="width:${pct}%"></div></div>` : ''}
+        </div>
+        <div class="episode-actions">
+          <button type="button" class="btn-primary ep-play-btn" style="padding:7px 14px;font-size:12px">${prog?.position > 5 && !prog?.completed ? 'Resume' : 'Play'}</button>
+          <button type="button" class="copy-btn ep-queue-btn" title="Add to Up Next">${isQueued ? 'Queued ✓' : '+ Next'}</button>
+          <button type="button" class="copy-btn ep-offline-btn" title="${isCached ? 'Saved offline (click to remove)' : 'Save episode offline'}">${isCached ? '✓ Off' : '↓'}</button>
+          <button type="button" class="copy-btn ep-played-btn" title="Toggle Played">${prog?.completed ? 'Unplayed' : '✓'}</button>
+        </div>
+      `;
+
+      row.querySelector('.pod-inbox-art').addEventListener('click', () => navigate('podcast', { id: ep.showId }));
+      row.querySelector('.pod-inbox-show').addEventListener('click', () => navigate('podcast', { id: ep.showId }));
+      row.querySelector('.ep-play-btn').addEventListener('click', () => playPodcastEpisode(ep, showObj));
+      row.querySelector('.ep-queue-btn').addEventListener('click', (e) => {
+        addEpisodeToPodcastQueue(ep, showObj);
+        e.currentTarget.textContent = 'Queued ✓';
+        const qTab = document.querySelector('[data-pod-tab="queue"]');
+        if (qTab) qTab.textContent = `Up Next (${state.podcastQueue.length})`;
+      });
+      row.querySelector('.ep-offline-btn').addEventListener('click', async (e) => {
+        if (state.offlineSongs[`pod:${ep.guid}`]) {
+          await removeOfflineItem(`pod:${ep.guid}`);
+          renderPodcastLatestList(container, allEpisodes);
+        } else {
+          await cachePodcastEpisodeOffline(ep, showObj, e.currentTarget);
+          renderPodcastLatestList(container, allEpisodes);
+        }
+      });
+      row.querySelector('.ep-played-btn').addEventListener('click', async () => {
+        const nextDone = !prog?.completed;
+        await fetch('/api/podcasts/progress', {
+          method: 'POST',
+          headers: userApiHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({
+            guid: ep.guid,
+            showId: ep.showId,
+            showTitle: ep.showTitle,
+            feedUrl: ep.feedUrl,
+            episodeTitle: ep.title,
+            audioUrl: ep.audioUrl,
+            artworkUrl: ep.artworkUrl || '',
+            position: nextDone ? ep.duration || 0 : 0,
+            duration: ep.duration || 0,
+            completed: nextDone
+          })
+        });
+        await loadPodcastState();
+        renderPodcastLatestList(container, allEpisodes);
+      });
+      list.appendChild(row);
     });
   }
 
@@ -7374,6 +7797,7 @@
         if (!confirm(`Unsubscribe from "${show.title}"?`)) return;
         const res = await fetch(`/api/podcasts/subscriptions?id=${encodeURIComponent(show.id)}`, { method: 'DELETE', headers: userApiHeaders() }).then((r) => r.json());
         state.podcasts = res.subscriptions || [];
+        state.podcastLatestCache = null;
         showToast(`Unsubscribed from ${show.title}`);
         navigate('podcasts', null, false);
       });
@@ -7403,11 +7827,16 @@
           </div>
           <div class="episode-actions">
             <button type="button" class="btn-primary ep-play-btn" style="padding:7px 14px;font-size:12px">${prog?.position > 5 && !prog?.completed ? 'Resume' : 'Play'}</button>
+            <button type="button" class="copy-btn ep-queue-btn" title="Add to Up Next">${state.podcastQueue.some((q) => q.guid === ep.guid) ? 'Queued ✓' : '+ Next'}</button>
             <button type="button" class="copy-btn ep-offline-btn" title="${isCached ? 'Saved offline (click to remove)' : 'Save episode offline'}">${isCached ? '✓ Off' : '↓'}</button>
             <button type="button" class="copy-btn ep-played-btn" title="Toggle Played">${prog?.completed ? 'Unplayed' : '✓'}</button>
           </div>
         `;
         row.querySelector('.ep-play-btn').addEventListener('click', () => playPodcastEpisode(ep, show));
+        row.querySelector('.ep-queue-btn').addEventListener('click', (e) => {
+          addEpisodeToPodcastQueue(ep, { ...show, artworkUrl: ep.artworkUrl || art });
+          e.currentTarget.textContent = 'Queued ✓';
+        });
         row.querySelector('.ep-offline-btn').addEventListener('click', async (e) => {
           if (state.offlineSongs[`pod:${ep.guid}`]) {
             await removeOfflineItem(`pod:${ep.guid}`);
@@ -7496,6 +7925,7 @@
               body: JSON.stringify(pod)
             }).then((r) => r.json());
             state.podcasts = res.subscriptions || state.podcasts;
+            state.podcastLatestCache = null;
             btn.textContent = 'Subscribed ✓';
             showToast(`Subscribed to ${pod.title}`);
             if (state.view === 'podcasts') renderPodcasts();
@@ -7539,6 +7969,7 @@
         })
       }).then((r) => r.json());
       state.podcasts = res.subscriptions || state.podcasts;
+      state.podcastLatestCache = null;
       $('pod-rss-form').reset();
       $('podcast-modal').classList.add('hidden');
       showToast(`Subscribed to ${feed.title}`);
@@ -7555,7 +7986,11 @@
     if (state.currentItem.type === 'song') {
       state.stats.musicSec += 10;
     } else if (state.currentItem.type === 'podcast') {
-      state.stats.podcastSec += 10;
+      if (isCurrentItemAudiobook(state.currentItem)) {
+        state.stats.audiobookSec = Number(state.stats.audiobookSec || 0) + 10;
+      } else {
+        state.stats.podcastSec += 10;
+      }
     } else if (state.currentItem.type === 'radio') {
       state.stats.radioSec += 10;
       const id = String(state.currentItem.id);
@@ -7573,21 +8008,29 @@
     vc.innerHTML = '<p style="color:var(--text-secondary)">Loading your listening stats...</p>';
 
     try {
-      const [scanRes, freqRes] = await Promise.all([
+      const [scanRes, freqRes, , bmRes] = await Promise.all([
         api('getScanStatus').catch(() => ({ scanStatus: {} })),
         api('getAlbumList2', { type: 'frequent', size: 6 }).catch(() => ({ albumList2: {} })),
-        loadPodcastState()
+        loadPodcastState(),
+        fetchAudiobookBookmarks('').catch(() => []),
+        loadAbsLibrary().catch(() => null)
       ]);
 
       const totalTracks = scanRes.scanStatus?.count || 0;
       const topAlbums = freqRes.albumList2?.album || [];
       const st = state.stats;
-      const totalSec = st.musicSec + st.radioSec + st.podcastSec;
-      const completedPods = Object.values(state.podcastProgress || {}).filter((p) => p && p.completed).length;
+      const bookSec = Number(st.audiobookSec || 0);
+      const totalSec = st.musicSec + st.radioSec + st.podcastSec + bookSec;
+      const completedPods = Object.values(state.podcastProgress || {}).filter(
+        (p) => p && p.completed && !isLibriVoxProgress(p)
+      ).length;
+      const finishedAbsBooks = Object.values(state.absProgress || {}).filter((p) => p && p.isFinished).length;
+      const totalBookmarks = Array.isArray(bmRes) ? bmRes.length : 0;
 
-      const mPct = totalSec ? (st.musicSec / totalSec) * 100 : 34;
-      const rPct = totalSec ? (st.radioSec / totalSec) * 100 : 33;
-      const pPct = totalSec ? (st.podcastSec / totalSec) * 100 : 33;
+      const mPct = totalSec ? (st.musicSec / totalSec) * 100 : 25;
+      const rPct = totalSec ? (st.radioSec / totalSec) * 100 : 25;
+      const pPct = totalSec ? (st.podcastSec / totalSec) * 100 : 25;
+      const bPct = totalSec ? (bookSec / totalSec) * 100 : 25;
 
       vc.innerHTML = `
         <div class="stats-kpi-grid">
@@ -7599,7 +8042,7 @@
           <div class="stats-kpi-card">
             <div class="stats-kpi-label">Listening Time</div>
             <div class="stats-kpi-value">${formatHoursMins(totalSec)}</div>
-            <div class="stats-kpi-sub">Music • Radio • Podcasts</div>
+            <div class="stats-kpi-sub">Music • Radio • Podcasts • Books</div>
           </div>
           <div class="stats-kpi-card">
             <div class="stats-kpi-label">Radio Discoveries</div>
@@ -7611,6 +8054,11 @@
             <div class="stats-kpi-value">${state.podcasts.length}</div>
             <div class="stats-kpi-sub">${completedPods} episode(s) finished</div>
           </div>
+          <div class="stats-kpi-card">
+            <div class="stats-kpi-label">Audiobooks</div>
+            <div class="stats-kpi-value">${formatHoursMins(bookSec)}</div>
+            <div class="stats-kpi-sub">${finishedAbsBooks} finished • ${totalBookmarks} bookmark(s)</div>
+          </div>
         </div>
 
         <section class="section">
@@ -7620,11 +8068,13 @@
               <div class="stats-mix-music" style="width:${mPct.toFixed(1)}%"></div>
               <div class="stats-mix-radio" style="width:${rPct.toFixed(1)}%"></div>
               <div class="stats-mix-pod" style="width:${pPct.toFixed(1)}%"></div>
+              <div class="stats-mix-book" style="width:${bPct.toFixed(1)}%"></div>
             </div>
             <div class="stats-legend">
               <span><i class="legend-dot" style="background:#1ed760"></i>Music: ${formatHoursMins(st.musicSec)}</span>
               <span><i class="legend-dot" style="background:#f43f5e"></i>Live Radio: ${formatHoursMins(st.radioSec)}</span>
               <span><i class="legend-dot" style="background:#38bdf8"></i>Podcasts: ${formatHoursMins(st.podcastSec)}</span>
+              <span><i class="legend-dot" style="background:#a855f7"></i>Audiobooks: ${formatHoursMins(bookSec)}</span>
             </div>
           </div>
         </section>
@@ -7694,7 +8144,7 @@
       badge.textContent = '● PLAYING LIVE';
       badge.classList.add('live');
     } else if (isPodcast) {
-      badge.textContent = `PODCAST • ${state.podcastSpeed}x`;
+      badge.textContent = `${isCurrentItemAudiobook(item) ? 'AUDIOBOOK' : 'PODCAST'} • ${state.podcastSpeed}x`;
       badge.classList.remove('live');
     } else if (item) {
       badge.textContent = playing ? 'MUSIC' : 'PAUSED';
@@ -8030,6 +8480,117 @@
     }
   }
 
+  // --- Audiobook Bookmarks (Audiobookshelf + LibriVox) ---
+  async function fetchAudiobookBookmarks(bookId = '') {
+    try {
+      const qs = bookId ? `?bookId=${encodeURIComponent(bookId)}` : '';
+      const data = await fetch(`/api/audiobooks/bookmarks${qs}`, { headers: userApiHeaders() }).then((r) => r.json());
+      const list = Array.isArray(data.bookmarks) ? data.bookmarks : [];
+      if (!bookId) state.audiobookBookmarks = list;
+      return list;
+    } catch {
+      return [];
+    }
+  }
+
+  async function saveAudiobookBookmark(payload) {
+    const r = await fetch('/api/audiobooks/bookmarks', {
+      method: 'POST',
+      headers: userApiHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(payload)
+    });
+    const data = await r.json();
+    if (!r.ok) throw new Error(data.error || 'Could not save bookmark');
+    return data;
+  }
+
+  async function deleteAudiobookBookmark(id) {
+    const r = await fetch(`/api/audiobooks/bookmarks/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      headers: userApiHeaders()
+    });
+    if (!r.ok) throw new Error('Could not delete bookmark');
+  }
+
+  async function bookmarkCurrentlyPlayingAudiobook() {
+    const item = state.currentItem;
+    if (!isCurrentItemAudiobook(item)) return;
+    const isAbs = Boolean(item.absItemId);
+    const bookId = isAbs ? item.absItemId : item.showId;
+    const curTime = isAbs ? (item.trackOffset || 0) + (audio.currentTime || 0) : audio.currentTime || 0;
+    const note = prompt(`Add bookmark at ${formatTime(curTime)} (optional note):`, '');
+    if (note === null) return;
+    try {
+      await saveAudiobookBookmark({
+        bookId,
+        bookTitle: isAbs ? (item.title.split(' — ')[0] || item.title) : item.showTitle,
+        time: Math.floor(curTime),
+        chapterTitle: item.title || '',
+        note: note.trim(),
+        guid: item.guid || '',
+        audioUrl: item.audioUrl || '',
+        feedUrl: item.feedUrl || '',
+        artworkUrl: item.artworkUrl || '',
+        source: isAbs ? 'abs' : 'librivox'
+      });
+      showToast(`Bookmarked at ${formatTime(curTime)}`);
+      if (state.view === 'audiobook' && state.viewParams?.id === bookId) {
+        renderAudiobookDetail(bookId);
+      } else if (state.view === 'librivox' && state.viewParams?.id === bookId) {
+        renderLibriVoxBook(state.viewParams);
+      }
+    } catch (err) {
+      showToast(`Bookmark error: ${err.message}`);
+    }
+  }
+
+  $('np-bookmark-btn')?.addEventListener('click', bookmarkCurrentlyPlayingAudiobook);
+
+  function renderBookmarksSection(container, bookmarks, onJump, onAfterDelete) {
+    if (!container) return;
+    if (!bookmarks.length) {
+      container.innerHTML = '';
+      return;
+    }
+    container.innerHTML = `
+      <div class="section-header"><h2>Bookmarks (${bookmarks.length})</h2></div>
+      <div class="bookmark-list"></div>
+    `;
+    const list = container.querySelector('.bookmark-list');
+    bookmarks.forEach((bm) => {
+      const row = document.createElement('div');
+      row.className = 'bookmark-row';
+      const dateStr = bm.createdAt
+        ? new Date(bm.createdAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
+        : '';
+      row.innerHTML = `
+        <div class="bookmark-main">
+          <div class="bookmark-top">
+            <span class="bookmark-time-pill">${formatTime(bm.time)}</span>
+            ${bm.chapterTitle ? `<span class="bookmark-chapter">${escapeHtml(bm.chapterTitle)}</span>` : ''}
+            ${dateStr ? `<span style="font-size:11px;color:var(--text-secondary)">${escapeHtml(dateStr)}</span>` : ''}
+          </div>
+          ${bm.note ? `<div class="bookmark-note">${escapeHtml(bm.note)}</div>` : ''}
+        </div>
+        <div class="episode-actions">
+          <button type="button" class="btn-primary bm-jump-btn" style="padding:6px 12px;font-size:12px">Jump</button>
+          <button type="button" class="copy-btn bm-del-btn" title="Delete bookmark">✕</button>
+        </div>
+      `;
+      row.querySelector('.bm-jump-btn').addEventListener('click', () => onJump(bm));
+      row.querySelector('.bm-del-btn').addEventListener('click', async () => {
+        try {
+          await deleteAudiobookBookmark(bm.id);
+          showToast('Bookmark removed');
+          onAfterDelete();
+        } catch (err) {
+          showToast(err.message);
+        }
+      });
+      list.appendChild(row);
+    });
+  }
+
   async function renderAudiobookDetail(bookId) {
     const vc = $('view-container');
     vc.innerHTML = '<p style="color:var(--text-secondary)">Loading audiobook...</p>';
@@ -8068,6 +8629,11 @@
         playAbsTrack(book, tr, Math.max(0, sec - tr.startOffset));
       };
 
+      const findChapterForTime = (sec) => {
+        const ch = chapters.find((c) => sec >= c.start && sec < c.end);
+        return ch ? ch.title : '';
+      };
+
       vc.innerHTML = `
         <div class="detail-hero">
           <img class="detail-art" src="${absCoverUrl(book.id)}" onerror="this.src='/icon.svg'" alt="" />
@@ -8077,15 +8643,50 @@
             <div class="detail-sub">${escapeHtml([book.author, book.narrator ? `Narrated by ${book.narrator}` : '', formatTime(book.duration)].filter(Boolean).join(' • '))}</div>
             <div class="detail-actions">
               <button id="ab-resume-btn" class="btn-primary">${curTime > 10 ? `Resume (${formatTime(curTime)})` : 'Play Book'}</button>
+              <button id="ab-bookmark-btn" class="btn-secondary">+ Bookmark</button>
               <button id="ab-offline-btn" class="btn-secondary">${offEntry ? `✓ Saved Offline (${formatMB(offEntry.sizeBytes)})` : '↓ Save Offline'}</button>
             </div>
           </div>
         </div>
+        <div id="ab-bookmarks-wrap"></div>
         <div class="section-header"><h2>${chapters.length ? 'Chapters' : 'Audio Files'}</h2></div>
         <div class="episode-list" id="ab-chapters-list"></div>
       `;
 
+      const loadBookMarks = async () => {
+        const bms = await fetchAudiobookBookmarks(book.id);
+        renderBookmarksSection(
+          $('ab-bookmarks-wrap'),
+          bms,
+          (bm) => jumpToTime(bm.time),
+          loadBookMarks
+        );
+      };
+      loadBookMarks();
+
       $('ab-resume-btn').addEventListener('click', () => jumpToTime(curTime));
+      $('ab-bookmark-btn').addEventListener('click', async () => {
+        const isPlayingThis = state.currentItem?.absItemId === book.id;
+        const pos = isPlayingThis
+          ? (state.currentItem.trackOffset || 0) + (audio.currentTime || 0)
+          : curTime;
+        const note = prompt(`Bookmark at ${formatTime(pos)} (optional note):`, '');
+        if (note === null) return;
+        try {
+          await saveAudiobookBookmark({
+            bookId: book.id,
+            bookTitle: book.title,
+            time: Math.floor(pos),
+            chapterTitle: findChapterForTime(pos),
+            note: note.trim(),
+            source: 'abs'
+          });
+          showToast(`Bookmarked at ${formatTime(pos)}`);
+          loadBookMarks();
+        } catch (err) {
+          showToast(`Bookmark error: ${err.message}`);
+        }
+      });
       $('ab-offline-btn').addEventListener('click', async (e) => {
         const btn = e.currentTarget;
         const key = `abs:${book.id}`;
@@ -8152,10 +8753,12 @@
             <div class="detail-sub">${escapeHtml([book.author, book.totalTime, `${chapters.length} chapters`].filter(Boolean).join(' • '))}</div>
             <div class="detail-actions">
               ${chapters.length ? '<button id="lv-play-first" class="btn-primary">Play Chapter 1</button>' : ''}
+              <button id="lv-bookmark-btn" class="btn-secondary">+ Bookmark</button>
               ${chapters.length ? '<button id="lv-save-all" class="btn-secondary">↓ Save Book Offline</button>' : ''}
             </div>
           </div>
         </div>
+        <div id="lv-bookmarks-wrap"></div>
         <div class="episode-list" id="lv-ch-list"></div>
       `;
       if (chapters.length) {
@@ -8173,6 +8776,46 @@
           btn.textContent = saved ? `✓ Saved (${saved}/${chapters.length} ch)` : '↓ Save Book Offline';
         });
       }
+      const loadLvBookmarks = async () => {
+        const bms = await fetchAudiobookBookmarks(book.id);
+        renderBookmarksSection(
+          $('lv-bookmarks-wrap'),
+          bms,
+          (bm) => {
+            const matched = chapters.find((c) => c.guid === bm.guid || c.audioUrl === bm.audioUrl) || chapters[0];
+            if (matched) playPodcastEpisode(matched, showObj, bm.time);
+          },
+          loadLvBookmarks
+        );
+      };
+      loadLvBookmarks();
+      $('lv-bookmark-btn').addEventListener('click', async () => {
+        const isPlayingThis = state.currentItem?.showId === book.id;
+        const pos = isPlayingThis ? audio.currentTime || 0 : 0;
+        const chTitle = isPlayingThis ? state.currentItem.title : chapters[0]?.title || '';
+        const guid = isPlayingThis ? state.currentItem.guid : chapters[0]?.guid || '';
+        const audioUrl = isPlayingThis ? state.currentItem.audioUrl : chapters[0]?.audioUrl || '';
+        const note = prompt(`Bookmark "${chTitle || book.title}" at ${formatTime(pos)} (optional note):`, '');
+        if (note === null) return;
+        try {
+          await saveAudiobookBookmark({
+            bookId: book.id,
+            bookTitle: book.title,
+            time: Math.floor(pos),
+            chapterTitle: chTitle,
+            note: note.trim(),
+            guid,
+            audioUrl,
+            feedUrl: book.feedUrl,
+            artworkUrl: showObj.artworkUrl,
+            source: 'librivox'
+          });
+          showToast(`Bookmarked at ${formatTime(pos)}`);
+          loadLvBookmarks();
+        } catch (err) {
+          showToast(`Bookmark error: ${err.message}`);
+        }
+      });
       const list = $('lv-ch-list');
       chapters.forEach((ch) => {
         const row = document.createElement('div');

@@ -1512,6 +1512,30 @@ function savePodcastStore(username, store) {
   fs.renameSync(tmp, userFile);
 }
 
+function loadBookmarksStore(username = 'default') {
+  const userFile = userDataPath(username, 'audiobook_bookmarks.json');
+  try {
+    if (fs.existsSync(userFile)) {
+      const parsed = JSON.parse(fs.readFileSync(userFile, 'utf8'));
+      if (Array.isArray(parsed.bookmarks)) return { bookmarks: parsed.bookmarks };
+    }
+  } catch {
+    // ignore corrupt/missing file
+  }
+  return { bookmarks: [] };
+}
+
+function saveBookmarksStore(username, store) {
+  if (typeof username === 'object' && store === undefined) {
+    store = username;
+    username = 'default';
+  }
+  const userFile = userDataPath(username, 'audiobook_bookmarks.json');
+  const tmp = `${userFile}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(store, null, 2), 'utf8');
+  fs.renameSync(tmp, userFile);
+}
+
 // --- 1-Click Full Album Lookup & Batch Soulseek Download ---
 async function lookupAlbumNameViaItunes(artist, title) {
   const term = [artist, title].filter(Boolean).join(' ').trim();
@@ -3152,10 +3176,10 @@ async function searchPodcasts(query) {
     }));
 }
 
-async function getPodcastFeed(feedUrl) {
+async function getPodcastFeed(feedUrl, forceRefresh = false) {
   const key = String(feedUrl || '').trim();
   const cached = podcastFeedCache.get(key);
-  if (cached && Date.now() - cached.ts < 10 * 60 * 1000) {
+  if (!forceRefresh && cached && Date.now() - cached.ts < 10 * 60 * 1000) {
     return cached.data;
   }
   const xml = await fetchText(key);
@@ -3165,6 +3189,53 @@ async function getPodcastFeed(feedUrl) {
   }
   podcastFeedCache.set(key, { ts: Date.now(), data });
   return data;
+}
+
+async function getLatestPodcastEpisodes(username = 'default', isAdmin = false, limit = 50, forceRefresh = false) {
+  const store = loadPodcastStore(username, isAdmin);
+  const subs = store.subscriptions || [];
+  if (!subs.length) return { episodes: [], refreshedAt: Date.now(), failedFeeds: 0 };
+
+  const all = [];
+  let failedFeeds = 0;
+  const concurrency = 5;
+  let idx = 0;
+
+  async function worker() {
+    while (idx < subs.length) {
+      const show = subs[idx++];
+      try {
+        if (!validateExternalUrl(show.feedUrl).ok) {
+          failedFeeds += 1;
+          continue;
+        }
+        const feed = await getPodcastFeed(show.feedUrl, forceRefresh);
+        const art = feed.artworkUrl || show.artworkUrl || '';
+        const eps = (feed.episodes || []).slice(0, 12);
+        for (const ep of eps) {
+          const ts = ep.pubDate ? Date.parse(ep.pubDate) : 0;
+          all.push({
+            ...ep,
+            pubTs: Number.isFinite(ts) ? ts : 0,
+            showId: show.id,
+            showTitle: show.title || feed.title || 'Podcast',
+            feedUrl: show.feedUrl,
+            artworkUrl: ep.artworkUrl || art
+          });
+        }
+      } catch {
+        failedFeeds += 1;
+      }
+    }
+  }
+
+  await Promise.all(Array.from({ length: Math.min(concurrency, subs.length) }, () => worker()));
+  all.sort((a, b) => (b.pubTs || 0) - (a.pubTs || 0));
+  return {
+    episodes: all.slice(0, Math.max(1, Math.min(120, Number(limit) || 50))),
+    refreshedAt: Date.now(),
+    failedFeeds
+  };
 }
 
 // --- Audiobookshelf & LibriVox Helpers ---
@@ -3939,14 +4010,28 @@ const server = http.createServer(async (req, res) => {
 
   if (pathname === '/api/podcasts/feed' && req.method === 'GET') {
     const feedUrl = urlObj.searchParams.get('url') || '';
+    const force = urlObj.searchParams.get('force') === '1';
     if (!feedUrl) return sendJson(res, 400, { error: 'Missing url parameter' });
     const check = validateExternalUrl(feedUrl);
     if (!check.ok) return sendJson(res, 403, { error: check.error });
     try {
-      const feed = await getPodcastFeed(feedUrl);
+      const feed = await getPodcastFeed(feedUrl, force);
       return sendJson(res, 200, feed);
     } catch (err) {
       return sendJson(res, 502, { error: 'Could not load podcast feed', detail: err.message });
+    }
+  }
+
+  if (pathname === '/api/podcasts/latest' && req.method === 'GET') {
+    const u = getReqUser(req, urlObj);
+    const isAdmin = req.headers['x-naviffy-admin'] === 'true';
+    const limit = Number(urlObj.searchParams.get('limit') || 50);
+    const force = urlObj.searchParams.get('force') === '1';
+    try {
+      const data = await getLatestPodcastEpisodes(u, isAdmin, limit, force);
+      return sendJson(res, 200, data);
+    } catch (err) {
+      return sendJson(res, 502, { episodes: [], error: err.message });
     }
   }
 
@@ -4244,6 +4329,56 @@ const server = http.createServer(async (req, res) => {
     } catch (err) {
       return sendJson(res, 502, { error: err.message });
     }
+  }
+
+  // --- Audiobook Bookmarks API (works for both Audiobookshelf & LibriVox) ---
+  if (pathname === '/api/audiobooks/bookmarks' && req.method === 'GET') {
+    const u = getReqUser(req, urlObj);
+    const bookId = urlObj.searchParams.get('bookId') || '';
+    const store = loadBookmarksStore(u);
+    const list = bookId
+      ? store.bookmarks.filter((b) => String(b.bookId) === String(bookId))
+      : store.bookmarks;
+    return sendJson(res, 200, { bookmarks: list });
+  }
+
+  if (pathname === '/api/audiobooks/bookmarks' && req.method === 'POST') {
+    try {
+      const u = getReqUser(req, urlObj);
+      const body = await readJsonBody(req);
+      const bookId = String(body.bookId || '').trim();
+      if (!bookId) return sendJson(res, 400, { error: 'bookId is required' });
+      const store = loadBookmarksStore(u);
+      const bm = {
+        id: crypto.randomBytes(6).toString('hex'),
+        bookId,
+        bookTitle: String(body.bookTitle || '').trim(),
+        time: Math.max(0, Number(body.time || 0)),
+        chapterTitle: String(body.chapterTitle || '').trim(),
+        note: String(body.note || '').trim().slice(0, 300),
+        guid: String(body.guid || '').trim(),
+        audioUrl: String(body.audioUrl || '').trim(),
+        feedUrl: String(body.feedUrl || '').trim(),
+        artworkUrl: String(body.artworkUrl || '').trim(),
+        source: String(body.source || 'abs'),
+        createdAt: Date.now()
+      };
+      store.bookmarks.unshift(bm);
+      saveBookmarksStore(u, store);
+      const bookMarks = store.bookmarks.filter((b) => String(b.bookId) === bookId);
+      return sendJson(res, 200, { bookmark: bm, bookmarks: bookMarks });
+    } catch (err) {
+      return sendJson(res, 400, { error: err.message });
+    }
+  }
+
+  if (pathname.startsWith('/api/audiobooks/bookmarks/') && req.method === 'DELETE') {
+    const u = getReqUser(req, urlObj);
+    const id = decodeURIComponent(pathname.slice('/api/audiobooks/bookmarks/'.length));
+    const store = loadBookmarksStore(u);
+    store.bookmarks = store.bookmarks.filter((b) => String(b.id) !== String(id));
+    saveBookmarksStore(u, store);
+    return sendJson(res, 200, { ok: true });
   }
 
   // Static PWA assets
