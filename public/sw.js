@@ -1,10 +1,17 @@
-const SHELL_CACHE = 'naviffy-shell-v24';
+const SHELL_CACHE = 'naviffy-shell-v25';
 const AUDIO_CACHE = 'naviffy-offline-audio-v1';
 const SHELL_FILES = ['/', '/index.html', '/styles.css', '/app.js', '/icon.svg', '/manifest.json'];
+const HLS_CDN_URL = 'https://cdn.jsdelivr.net/npm/hls.js@1.5.18/dist/hls.min.js';
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(SHELL_CACHE).then((cache) => cache.addAll(SHELL_FILES)).catch(() => {})
+    caches
+      .open(SHELL_CACHE)
+      .then(async (cache) => {
+        await cache.addAll(SHELL_FILES).catch(() => {});
+        await cache.add(HLS_CDN_URL).catch(() => {});
+      })
+      .catch(() => {})
   );
   self.skipWaiting();
 });
@@ -95,6 +102,34 @@ self.addEventListener('fetch', (event) => {
       );
       return;
     }
+  }
+
+  // Cache hls.js CDN script for offline playback
+  if (event.request.url === HLS_CDN_URL) {
+    event.respondWith(
+      caches.open(SHELL_CACHE).then(async (cache) => {
+        const cached = await cache.match(event.request);
+        if (cached) return cached;
+        const res = await fetch(event.request);
+        if (res && res.ok) cache.put(event.request, res.clone());
+        return res;
+      })
+    );
+    return;
+  }
+
+  // Network-first with offline fallback for /api/config so offline boot works cleanly
+  if (url.pathname === '/api/config') {
+    event.respondWith(
+      fetch(event.request, { cache: 'no-store' })
+        .then((res) => {
+          const clone = res.clone();
+          caches.open(SHELL_CACHE).then((cache) => cache.put(event.request, clone));
+          return res;
+        })
+        .catch(() => caches.match(event.request))
+    );
+    return;
   }
 
   // Network-first (bypassing HTTP cache) for app shell assets with offline cache fallback

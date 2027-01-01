@@ -10,6 +10,41 @@
   const OFFLINE_AUDIO_CACHE = 'naviffy-offline-audio-v1';
   const STATS_KEY = 'naviffy_stats_v1';
   const PODCAST_QUEUE_KEY = 'naviffy_podcast_queue_v1';
+  const DEVICE_ID_KEY = 'naviffy_device_id_v1';
+  const DEVICE_NAME_KEY = 'naviffy_device_name_v1';
+
+  function getOrCreateDeviceId() {
+    let id = localStorage.getItem(DEVICE_ID_KEY);
+    if (!id) {
+      id = `dev_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+      localStorage.setItem(DEVICE_ID_KEY, id);
+    }
+    return id;
+  }
+
+  function detectDefaultDeviceName() {
+    const ua = navigator.userAgent || '';
+    const isStandalone = window.matchMedia?.('(display-mode: standalone)').matches || navigator.standalone;
+    let os = 'Device';
+    if (/iPhone/i.test(ua)) os = 'iPhone';
+    else if (/iPad/i.test(ua)) os = 'iPad';
+    else if (/Android/i.test(ua)) os = 'Android';
+    else if (/Macintosh|Mac OS X/i.test(ua)) os = 'Mac';
+    else if (/Windows/i.test(ua)) os = 'Windows';
+    else if (/Linux/i.test(ua)) os = 'Linux';
+    const app = isStandalone ? 'App' : /Chrome|CriOS/i.test(ua) ? 'Chrome' : /Firefox/i.test(ua) ? 'Firefox' : /Safari/i.test(ua) ? 'Safari' : 'Browser';
+    return `${os} ${app}`;
+  }
+
+  function getDeviceName() {
+    return localStorage.getItem(DEVICE_NAME_KEY) || detectDefaultDeviceName();
+  }
+
+  function setDeviceName(name) {
+    const clean = String(name || '').trim().slice(0, 50) || detectDefaultDeviceName();
+    localStorage.setItem(DEVICE_NAME_KEY, clean);
+    return clean;
+  }
 
   function loadStats() {
     try {
@@ -366,7 +401,15 @@
     curatedRadioTab: 'radioparadise',
     concertQuery: '',
     concertYear: '',
-    concertSort: 'downloads'
+    concertSort: 'downloads',
+    offlineMode: !navigator.onLine,
+    offlineFilter: 'all',
+    deviceId: getOrCreateDeviceId(),
+    deviceName: getDeviceName(),
+    remoteDevices: [],
+    remotePollTimer: null,
+    remoteModalTimer: null,
+    wrappedData: null
   };
 
   // DOM helpers
@@ -479,11 +522,20 @@
       try {
         state.auth = JSON.parse(saved);
         await api('ping');
+        state.offlineMode = false;
         enterApp();
         return;
-      } catch {
+      } catch (err) {
+        const msg = String(err?.message || '').toLowerCase();
+        const isAuthError = msg.includes('wrong username') || msg.includes('password') || msg.includes('authentication');
+        if (!isAuthError) {
+          // Server unreachable (flight / subway / offline): keep auth and boot into Offline Mode
+          state.offlineMode = true;
+          enterApp(true);
+          return;
+        }
         state.auth = null;
-    state.isAdmin = undefined;
+        state.isAdmin = undefined;
         localStorage.removeItem(STORAGE_KEY);
       }
     }
@@ -496,14 +548,21 @@
     $('login-screen').classList.remove('hidden');
   }
 
-  async function enterApp() {
+  async function enterApp(startOffline = false) {
     $('login-screen').classList.add('hidden');
     $('app-shell').classList.remove('hidden');
     audio.volume = parseFloat($('volume-bar').value) || 0.9;
+    updateOfflineModeBanner();
+    if (startOffline) {
+      navigate('offline', null, false);
+      showToast('Offline Mode — showing your downloaded audio');
+      return;
+    }
     await Promise.allSettled([loadPlaylistsSidebar(), loadRadios(), loadPodcastState()]);
     navigate('home', null, false);
     startLibrarySync();
     startSlskdBadgePoller();
+    startRemoteHeartbeat();
   }
 
   $('login-form').addEventListener('submit', async (e) => {
@@ -756,6 +815,7 @@
     else if (view === 'search') renderSearch(params);
     else if (view === 'radio') renderRadio();
     else if (view === 'library') renderLibrary();
+    else if (view === 'offline') renderOfflineHub();
     else if (view === 'album') renderAlbum(params.id);
     else if (view === 'artist') renderArtist(params.id);
     else if (view === 'playlist') renderPlaylist(params.id);
@@ -5925,6 +5985,17 @@
           </div>
           <div class="settings-row">
             <div>
+              <div class="settings-label">Backup &amp; Restore (JSON)</div>
+              <div class="settings-desc">Export or restore settings, EQ, stats, bookmarks, and radio pins</div>
+            </div>
+            <div style="display:flex;gap:6px">
+              <input type="file" id="backup-file-input" accept=".json,application/json" class="hidden" />
+              <button id="setting-backup-import" class="btn-ghost-sm">Import</button>
+              <button id="setting-backup-export" class="btn-ghost-sm">Export</button>
+            </div>
+          </div>
+          <div class="settings-row">
+            <div>
               <div class="settings-label">Naviffy</div>
               <div class="settings-desc">Open-source PWA for Navidrome</div>
             </div>
@@ -6091,6 +6162,103 @@
     $('setting-quickpicks').addEventListener('change', (e) => {
       saveSettings({ showQuickPicks: e.target.value === 'true' });
       showToast('Home layout updated');
+    });
+
+    $('setting-backup-export')?.addEventListener('click', async () => {
+      try {
+        const bookmarks = await fetchAudiobookBookmarks('').catch(() => []);
+        const backup = {
+          app: 'naviffy',
+          version: 1,
+          exportedAt: new Date().toISOString(),
+          settings: state.settings,
+          eq: state.eq,
+          stats: state.stats,
+          pinnedRadios: state.pinnedRadios,
+          recentRadios: state.recentRadios,
+          radioHistory: state.radioHistory,
+          stationPrefs: state.stationPrefs,
+          podcastQueue: state.podcastQueue,
+          deviceName: state.deviceName,
+          audiobookBookmarks: bookmarks
+        };
+        const blob = new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `naviffy-backup-${new Date().toISOString().slice(0, 10)}.json`;
+        a.click();
+        URL.revokeObjectURL(url);
+        showToast('Backup exported!');
+      } catch (err) {
+        showToast(`Backup export failed: ${err.message}`);
+      }
+    });
+
+    $('setting-backup-import')?.addEventListener('click', () => $('backup-file-input')?.click());
+    $('backup-file-input')?.addEventListener('change', async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      try {
+        const data = JSON.parse(await file.text());
+        if (!data || typeof data !== 'object' || data.app !== 'naviffy') {
+          throw new Error('Not a valid Naviffy backup file');
+        }
+        if (data.settings && typeof data.settings === 'object') {
+          saveSettings(data.settings);
+        }
+        if (data.eq && Array.isArray(data.eq.bands) && data.eq.bands.length === 5) {
+          state.eq = {
+            preset: data.eq.preset || 'custom',
+            bands: data.eq.bands.map(Number),
+            voiceBoost: Boolean(data.eq.voiceBoost),
+            voiceBoostAuto: Boolean(data.eq.voiceBoostAuto)
+          };
+          saveEqState();
+          applyEqBands(state.eq.bands, state.eq.preset);
+        }
+        if (data.stats && typeof data.stats === 'object') {
+          state.stats = { ...loadStats(), ...data.stats };
+          saveStats();
+        }
+        if (Array.isArray(data.pinnedRadios)) {
+          state.pinnedRadios = data.pinnedRadios;
+          localStorage.setItem(PINNED_RADIOS_KEY, JSON.stringify(state.pinnedRadios));
+        }
+        if (Array.isArray(data.recentRadios)) {
+          state.recentRadios = data.recentRadios;
+          localStorage.setItem(RECENT_RADIOS_KEY, JSON.stringify(state.recentRadios));
+        }
+        if (Array.isArray(data.radioHistory)) {
+          state.radioHistory = data.radioHistory;
+          localStorage.setItem(RADIO_HISTORY_KEY, JSON.stringify(state.radioHistory));
+        }
+        if (data.stationPrefs && typeof data.stationPrefs === 'object') {
+          state.stationPrefs = data.stationPrefs;
+          localStorage.setItem(STATION_PREFS_KEY, JSON.stringify(state.stationPrefs));
+        }
+        if (Array.isArray(data.podcastQueue)) {
+          state.podcastQueue = data.podcastQueue;
+          savePodcastQueue();
+        }
+        if (data.deviceName) {
+          state.deviceName = setDeviceName(data.deviceName);
+        }
+        if (Array.isArray(data.audiobookBookmarks) && data.audiobookBookmarks.length) {
+          const existing = await fetchAudiobookBookmarks('').catch(() => []);
+          const existingKeys = new Set(existing.map((b) => `${b.bookId}:${b.time}:${b.note}`));
+          for (const bm of data.audiobookBookmarks) {
+            const k = `${bm.bookId}:${bm.time}:${bm.note || ''}`;
+            if (bm.bookId && !existingKeys.has(k)) {
+              await saveAudiobookBookmark(bm).catch(() => {});
+            }
+          }
+        }
+        showToast('Backup restored!');
+        renderSettings();
+      } catch (err) {
+        showToast(`Import failed: ${err.message}`);
+      }
     });
 
     // Quick-jump section pills for effortless mobile navigation
@@ -8033,6 +8201,10 @@
       const bPct = totalSec ? (bookSec / totalSec) * 100 : 25;
 
       vc.innerHTML = `
+        <div class="section-header" style="margin-bottom:16px">
+          <h2>Your Listening Overview</h2>
+          <button type="button" id="open-wrapped-btn" class="btn-primary" style="padding:9px 16px;font-size:13px">✨ View Naviffy Wrapped</button>
+        </div>
         <div class="stats-kpi-grid">
           <div class="stats-kpi-card">
             <div class="stats-kpi-label">Library Tracks</div>
@@ -8089,6 +8261,26 @@
         .filter((x) => x.sec > 0)
         .sort((a, b) => b.sec - a.sec)
         .slice(0, 5);
+
+      $('open-wrapped-btn')?.addEventListener('click', () => {
+        openWrappedModal({
+          totalTracks,
+          totalSec,
+          musicSec: st.musicSec,
+          radioSec: st.radioSec,
+          podcastSec: st.podcastSec,
+          bookSec,
+          radioDiscoveries: state.radioHistory.length,
+          soulseekDownloads: st.soulseekDownloads,
+          podcastsCount: state.podcasts.length,
+          completedPods,
+          finishedAbsBooks,
+          totalBookmarks,
+          topRadios: radioEntries,
+          topAlbums: topAlbums.slice(0, 5),
+          offlineStats: getOfflineBreakdown()
+        });
+      });
 
       if (radioEntries.length) {
         const rw = $('stats-radio-wrap');
@@ -9212,6 +9404,645 @@
       if ($('driving-overlay')?.classList.contains('hidden')) openDrivingMode();
       else closeDrivingMode();
     }
+  });
+
+  // =========================================================================
+  // Feature 4: Cross-Device Remote Control & Playback Handoff
+  // =========================================================================
+  function buildRemoteSnapshot() {
+    const item = state.currentItem;
+    const slimItem = item
+      ? {
+          type: item.type,
+          id: item.id || '',
+          title: item.title || item.name || '',
+          name: item.name || '',
+          artist: item.artist || '',
+          album: item.album || '',
+          coverArt: item.coverArt || '',
+          artworkUrl: item.artworkUrl || '',
+          streamUrl: item.streamUrl || '',
+          audioUrl: item.audioUrl || '',
+          guid: item.guid || '',
+          showId: item.showId || '',
+          showTitle: item.showTitle || '',
+          feedUrl: item.feedUrl || '',
+          absItemId: item.absItemId || '',
+          trackOffset: item.trackOffset || 0,
+          duration: item.duration || 0
+        }
+      : null;
+    return {
+      deviceId: state.deviceId,
+      deviceName: state.deviceName,
+      isPlaying: !audio.paused && Boolean(item),
+      volume: audio.volume,
+      currentTime: Number.isFinite(audio.currentTime) ? audio.currentTime : 0,
+      duration: Number.isFinite(audio.duration) ? audio.duration : (item?.duration || 0),
+      podcastSpeed: Number(state.podcastSpeed || 1),
+      currentItem: slimItem,
+      queue: state.currentItem?.type === 'song' ? state.queue.slice(0, 80) : [],
+      queueIndex: state.queueIndex
+    };
+  }
+
+  function updateDevicesBadge() {
+    const badge = $('topbar-devices-badge');
+    if (!badge) return;
+    const others = (state.remoteDevices || []).filter((d) => d.deviceId !== state.deviceId);
+    badge.textContent = String(others.length);
+    badge.classList.toggle('hidden', others.length === 0);
+  }
+
+  async function applyHandoffPayload(payload) {
+    if (!payload || !payload.currentItem) return;
+    const item = payload.currentItem;
+    const seekTo = Math.max(0, Number(payload.currentTime || 0));
+    if (item.type === 'radio') {
+      playRadio(item);
+      showToast(`Handed off radio: ${item.name || item.title}`);
+      return;
+    }
+    if (item.type === 'podcast') {
+      if (payload.podcastSpeed) {
+        state.podcastSpeed = Number(payload.podcastSpeed);
+      }
+      if (item.absItemId) {
+        navigate('audiobook', { id: item.absItemId });
+        showToast(`Opened audiobook "${item.showTitle || item.title}" — tap Resume`);
+        return;
+      }
+      playPodcastEpisode(
+        {
+          guid: item.guid,
+          title: item.title,
+          audioUrl: item.audioUrl,
+          duration: item.duration,
+          artworkUrl: item.artworkUrl
+        },
+        {
+          id: item.showId,
+          title: item.showTitle,
+          feedUrl: item.feedUrl,
+          artworkUrl: item.artworkUrl
+        },
+        seekTo
+      );
+      showToast(`Transferred "${item.title}" at ${formatTime(seekTo)}`);
+      return;
+    }
+    // Music song handoff
+    const queue = Array.isArray(payload.queue) && payload.queue.length ? payload.queue : [item];
+    const idx =
+      Number.isFinite(Number(payload.queueIndex)) && payload.queueIndex >= 0 && payload.queueIndex < queue.length
+        ? Number(payload.queueIndex)
+        : 0;
+    state.queue = queue;
+    playSongAt(idx);
+    if (seekTo > 2) {
+      const onLoaded = () => {
+        audio.removeEventListener('loadedmetadata', onLoaded);
+        if (!audio.duration || seekTo < audio.duration - 2) audio.currentTime = seekTo;
+      };
+      audio.addEventListener('loadedmetadata', onLoaded);
+    }
+    showToast(`Transferred "${item.title}" at ${formatTime(seekTo)}`);
+  }
+
+  async function executeRemoteCommand(cmd) {
+    if (!cmd || !cmd.command) return;
+    const { command, payload = {}, from = 'Remote' } = cmd;
+    if (command === 'togglePlay') {
+      togglePlayPause();
+    } else if (command === 'play') {
+      if (audio.paused && state.currentItem) audio.play().catch(() => {});
+    } else if (command === 'pause') {
+      if (!audio.paused) audio.pause();
+    } else if (command === 'next') {
+      playNext();
+    } else if (command === 'prev') {
+      playPrev();
+    } else if (command === 'volume' && Number.isFinite(Number(payload.volume))) {
+      const v = Math.min(1, Math.max(0, Number(payload.volume)));
+      audio.volume = v;
+      if ($('volume-bar')) $('volume-bar').value = String(v);
+    } else if (command === 'seek' && Number.isFinite(Number(payload.time))) {
+      audio.currentTime = Math.max(0, Number(payload.time));
+    } else if (command === 'handoff') {
+      await applyHandoffPayload(payload);
+    }
+    if (command !== 'volume') {
+      showToast(`Remote (${from}): ${command}`);
+    }
+  }
+
+  async function sendRemoteHeartbeat(renderIfOpen = false) {
+    if (!state.auth || state.offlineMode) return;
+    try {
+      const res = await fetch('/api/remote/heartbeat', {
+        method: 'POST',
+        headers: userApiHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(buildRemoteSnapshot())
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      state.remoteDevices = Array.isArray(data.devices) ? data.devices : [];
+      updateDevicesBadge();
+      if (Array.isArray(data.commands)) {
+        for (const cmd of data.commands) {
+          await executeRemoteCommand(cmd);
+        }
+      }
+      if (renderIfOpen && !$('devices-modal')?.classList.contains('hidden')) {
+        renderDevicesList();
+      }
+    } catch {
+      // ignore transient offline errors
+    }
+  }
+
+  function startRemoteHeartbeat() {
+    clearInterval(state.remotePollTimer);
+    sendRemoteHeartbeat(false);
+    state.remotePollTimer = setInterval(() => {
+      const modalOpen = !$('devices-modal')?.classList.contains('hidden');
+      if (document.visibilityState === 'visible' || !audio.paused || modalOpen) {
+        sendRemoteHeartbeat(modalOpen);
+      }
+    }, 3000);
+  }
+
+  async function sendRemoteCommand(targetDeviceId, command, payload = {}) {
+    try {
+      const res = await fetch('/api/remote/command', {
+        method: 'POST',
+        headers: userApiHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          targetDeviceId,
+          command,
+          payload,
+          fromDeviceName: state.deviceName
+        })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Command failed');
+      setTimeout(() => sendRemoteHeartbeat(true), 600);
+    } catch (err) {
+      showToast(`Remote error: ${err.message}`);
+    }
+  }
+
+  function renderDevicesList() {
+    const listEl = $('devices-list');
+    if (!listEl) return;
+    const devices = state.remoteDevices || [];
+    if (!devices.length) {
+      listEl.innerHTML = '<div class="radio-dir-empty">No devices online yet. Open Naviffy on another phone or computer signed into the same account!</div>';
+      return;
+    }
+    listEl.innerHTML = '';
+    devices.forEach((dev) => {
+      const isSelf = dev.deviceId === state.deviceId;
+      const card = document.createElement('div');
+      card.className = `device-card${isSelf ? ' is-self' : ''}`;
+      const item = dev.currentItem;
+      const nowLabel = item
+        ? `<strong>${escapeHtml(item.title || item.name || 'Playing')}</strong>${
+            item.artist || item.showTitle ? ` — ${escapeHtml(item.artist || item.showTitle)}` : ''
+          }${dev.duration > 0 ? ` (${formatTime(dev.currentTime)} / ${formatTime(dev.duration)})` : ''}`
+        : 'Idle — nothing playing';
+
+      card.innerHTML = `
+        <div class="device-card-head">
+          <div class="device-name">
+            <span class="device-dot" style="background:${dev.isPlaying ? '#1ed760' : '#94a3b8'}"></span>
+            <span>${escapeHtml(dev.deviceName)}${isSelf ? ' (This Device)' : ''}</span>
+          </div>
+          <span class="slsk-state-pill ${dev.isPlaying ? 'completed' : 'queued'}">${dev.isPlaying ? 'Playing' : 'Idle'}</span>
+        </div>
+        <div class="device-now">${nowLabel}</div>
+        ${
+          !isSelf
+            ? `
+          <div class="device-controls-row">
+            <button type="button" class="copy-btn dev-prev">⏮ Prev</button>
+            <button type="button" class="btn-primary dev-play" style="padding:6px 12px;font-size:12px">${dev.isPlaying ? '⏸ Pause' : '▶ Play'}</button>
+            <button type="button" class="copy-btn dev-next">⏭ Next</button>
+            ${item ? '<button type="button" class="copy-btn dev-pull" title="Move playback to this device">📲 Transfer Here</button>' : ''}
+            ${state.currentItem ? '<button type="button" class="copy-btn dev-push" title="Send what is playing here to this device">📡 Send Here</button>' : ''}
+            <label class="device-vol-wrap">
+              <span>Vol</span>
+              <input type="range" class="device-vol-slider" min="0" max="1" step="0.05" value="${Number(dev.volume ?? 0.9).toFixed(2)}" />
+            </label>
+          </div>
+        `
+            : ''
+        }
+      `;
+
+      if (!isSelf) {
+        card.querySelector('.dev-prev')?.addEventListener('click', () => sendRemoteCommand(dev.deviceId, 'prev'));
+        card.querySelector('.dev-play')?.addEventListener('click', () => sendRemoteCommand(dev.deviceId, 'togglePlay'));
+        card.querySelector('.dev-next')?.addEventListener('click', () => sendRemoteCommand(dev.deviceId, 'next'));
+        card.querySelector('.device-vol-slider')?.addEventListener('change', (e) => {
+          sendRemoteCommand(dev.deviceId, 'volume', { volume: Number(e.target.value) });
+        });
+        card.querySelector('.dev-pull')?.addEventListener('click', async () => {
+          await applyHandoffPayload(dev);
+          await sendRemoteCommand(dev.deviceId, 'pause');
+          closeDevicesModal();
+        });
+        card.querySelector('.dev-push')?.addEventListener('click', async () => {
+          const snap = buildRemoteSnapshot();
+          await sendRemoteCommand(dev.deviceId, 'handoff', snap);
+          if (!audio.paused) audio.pause();
+          showToast(`Sent playback to ${dev.deviceName}`);
+        });
+      }
+      listEl.appendChild(card);
+    });
+  }
+
+  function openDevicesModal() {
+    $('device-name-input').value = state.deviceName;
+    $('devices-modal').classList.remove('hidden');
+    sendRemoteHeartbeat(true);
+    clearInterval(state.remoteModalTimer);
+    state.remoteModalTimer = setInterval(() => sendRemoteHeartbeat(true), 2000);
+  }
+
+  function closeDevicesModal() {
+    clearInterval(state.remoteModalTimer);
+    state.remoteModalTimer = null;
+    $('devices-modal').classList.add('hidden');
+  }
+
+  $('topbar-devices-btn')?.addEventListener('click', openDevicesModal);
+  $('np-devices-btn')?.addEventListener('click', openDevicesModal);
+  $('devices-modal-close')?.addEventListener('click', closeDevicesModal);
+  $('devices-refresh-btn')?.addEventListener('click', () => sendRemoteHeartbeat(true));
+  $('devices-modal')?.addEventListener('click', (e) => {
+    if (e.target.id === 'devices-modal') closeDevicesModal();
+  });
+  $('device-name-save')?.addEventListener('click', () => {
+    state.deviceName = setDeviceName($('device-name-input').value);
+    showToast(`Device renamed to "${state.deviceName}"`);
+    sendRemoteHeartbeat(true);
+  });
+
+  // =========================================================================
+  // Feature 6: Offline "Flight Mode" Hub
+  // =========================================================================
+  function updateOfflineModeBanner() {
+    const pill = $('topbar-offline-pill');
+    if (!pill) return;
+    pill.classList.toggle('hidden', !state.offlineMode);
+  }
+
+  $('topbar-offline-pill')?.addEventListener('click', () => navigate('offline'));
+
+  window.addEventListener('offline', () => {
+    state.offlineMode = true;
+    updateOfflineModeBanner();
+    showToast('You are offline — Offline Hub is ready');
+  });
+
+  window.addEventListener('online', async () => {
+    if (state.auth) {
+      try {
+        await api('ping');
+        state.offlineMode = false;
+        updateOfflineModeBanner();
+        showToast('Back online!');
+        startLibrarySync();
+        startRemoteHeartbeat();
+      } catch {
+        // server still unreachable
+      }
+    }
+  });
+
+  function renderOfflineHub() {
+    $('topbar-title').textContent = 'Offline Hub';
+    const vc = $('view-container');
+    const breakdown = getOfflineBreakdown();
+    const entries = Object.entries(state.offlineSongs || {}).map(([key, val]) => ({ key, ...val }));
+
+    const songs = entries.filter((x) => x.kind !== 'podcast' && x.kind !== 'audiobook');
+    const podcasts = entries.filter((x) => x.kind === 'podcast' && !String(x.showId || '').startsWith('lv-'));
+    const books = entries.filter((x) => x.kind === 'audiobook' || (x.kind === 'podcast' && String(x.showId || '').startsWith('lv-')));
+
+    const filter = state.offlineFilter || 'all';
+    const shown =
+      filter === 'music' ? songs : filter === 'podcasts' ? podcasts : filter === 'books' ? books : entries;
+
+    vc.innerHTML = `
+      <div class="offline-hub-banner${state.offlineMode ? ' is-offline' : ''}">
+        <div>
+          <div style="font-size:16px;font-weight:800;color:#fff">${state.offlineMode ? '✈ Flight Mode Active' : 'Offline Library Hub'}</div>
+          <div style="font-size:12.5px;color:var(--text-secondary);margin-top:3px">
+            ${formatMB(breakdown.totalBytes)} cached on this device • ${songs.length} song(s), ${podcasts.length} podcast(s), ${books.length} audiobook(s)
+          </div>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          ${songs.length ? '<button type="button" id="off-shuffle-btn" class="btn-primary" style="padding:8px 14px;font-size:12.5px">🔀 Shuffle Offline Music</button>' : ''}
+          ${state.offlineMode ? '<button type="button" id="off-retry-btn" class="btn-ghost-sm">↻ Reconnect Server</button>' : '<button type="button" id="off-settings-btn" class="btn-ghost-sm">Storage Settings</button>'}
+        </div>
+      </div>
+
+      <div class="pod-view-bar">
+        <div class="pod-view-tabs">
+          <button type="button" class="pod-view-tab${filter === 'all' ? ' active' : ''}" data-off-tab="all">All (${entries.length})</button>
+          <button type="button" class="pod-view-tab${filter === 'music' ? ' active' : ''}" data-off-tab="music">Music (${songs.length})</button>
+          <button type="button" class="pod-view-tab${filter === 'podcasts' ? ' active' : ''}" data-off-tab="podcasts">Podcasts (${podcasts.length})</button>
+          <button type="button" class="pod-view-tab${filter === 'books' ? ' active' : ''}" data-off-tab="books">Audiobooks (${books.length})</button>
+        </div>
+      </div>
+      <div id="off-list-wrap"></div>
+    `;
+
+    vc.querySelectorAll('[data-off-tab]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.offlineFilter = btn.dataset.offTab;
+        renderOfflineHub();
+      });
+    });
+
+    $('off-settings-btn')?.addEventListener('click', () => navigate('settings'));
+    $('off-retry-btn')?.addEventListener('click', async () => {
+      try {
+        await api('ping');
+        state.offlineMode = false;
+        updateOfflineModeBanner();
+        showToast('Reconnected to Navidrome!');
+        navigate('home');
+      } catch {
+        showToast('Still offline — server unreachable');
+      }
+    });
+
+    $('off-shuffle-btn')?.addEventListener('click', () => {
+      const shuffled = songs.slice().sort(() => Math.random() - 0.5);
+      state.queue = shuffled;
+      playSongAt(0);
+      showToast(`Shuffling ${shuffled.length} offline song(s)`);
+    });
+
+    const wrap = $('off-list-wrap');
+    if (!shown.length) {
+      wrap.innerHTML = `
+        <div class="empty-state">
+          <h3>Nothing saved offline${filter !== 'all' ? ' in this category' : ''} yet</h3>
+          <p>Tap the <strong>↓</strong> offline button on any song, album, podcast episode, or audiobook to download it for flights and commutes.</p>
+        </div>
+      `;
+      return;
+    }
+
+    wrap.innerHTML = '<div class="episode-list" id="off-items-list"></div>';
+    const list = $('off-items-list');
+    shown.forEach((item) => {
+      const isBook = item.kind === 'audiobook' || (item.kind === 'podcast' && String(item.showId || '').startsWith('lv-'));
+      const isPod = item.kind === 'podcast' && !isBook;
+      const typeLabel = isBook ? 'Audiobook' : isPod ? 'Podcast' : 'Music';
+      const sub = isBook
+        ? item.author || item.showTitle || 'Audiobook'
+        : isPod
+          ? item.showTitle || 'Podcast'
+          : [item.artist, item.album].filter(Boolean).join(' • ');
+
+      const row = document.createElement('div');
+      row.className = 'episode-row';
+      row.innerHTML = `
+        <div class="episode-info">
+          <div class="episode-title">${escapeHtml(item.title || 'Saved Audio')}</div>
+          <div class="episode-meta">
+            <span class="offline-badge">${typeLabel}</span>
+            ${sub ? `<span>${escapeHtml(sub)}</span>` : ''}
+            ${item.sizeBytes ? `<span>${formatMB(item.sizeBytes)}</span>` : ''}
+          </div>
+        </div>
+        <div class="episode-actions">
+          <button type="button" class="btn-primary off-play-btn" style="padding:7px 14px;font-size:12px">${item.kind === 'audiobook' ? 'Open' : 'Play'}</button>
+          <button type="button" class="copy-btn off-del-btn" title="Remove from device">✕</button>
+        </div>
+      `;
+
+      row.querySelector('.off-play-btn').addEventListener('click', () => {
+        if (item.kind === 'audiobook') {
+          navigate('audiobook', { id: item.bookId || item.key.replace(/^abs:/, '') });
+        } else if (item.kind === 'podcast') {
+          playPodcastEpisode(
+            {
+              guid: item.guid,
+              title: item.title,
+              audioUrl: item.audioUrl,
+              duration: item.duration,
+              artworkUrl: item.artworkUrl
+            },
+            {
+              id: item.showId,
+              title: item.showTitle,
+              feedUrl: item.feedUrl,
+              artworkUrl: item.artworkUrl
+            }
+          );
+        } else {
+          const songIdx = songs.findIndex((s) => s.id === item.id);
+          state.queue = songs;
+          playSongAt(songIdx >= 0 ? songIdx : 0);
+        }
+      });
+
+      row.querySelector('.off-del-btn').addEventListener('click', async () => {
+        await removeOfflineItem(item.key);
+        renderOfflineHub();
+      });
+
+      list.appendChild(row);
+    });
+  }
+
+  // =========================================================================
+  // Feature 8: "Naviffy Wrapped" Recap Modal & PNG Share Card
+  // =========================================================================
+  function computeListeningPersonality(d) {
+    const total = Math.max(1, d.totalSec);
+    if (d.radioSec / total >= 0.45) return '📻 Live Radio Explorer';
+    if (d.bookSec / total >= 0.4) return '📚 Audiobook Binger';
+    if (d.podcastSec / total >= 0.4) return '🎙️ Podcast Connoisseur';
+    if (d.musicSec / total >= 0.65) return '🎵 Library Purist';
+    return '🎧 All-Rounder Audiophile';
+  }
+
+  function openWrappedModal(d) {
+    state.wrappedData = d;
+    const personality = computeListeningPersonality(d);
+    const total = Math.max(1, d.totalSec);
+    const mPct = Math.round((d.musicSec / total) * 100);
+    const rPct = Math.round((d.radioSec / total) * 100);
+    const pPct = Math.round((d.podcastSec / total) * 100);
+    const bPct = Math.max(0, 100 - mPct - rPct - pPct);
+
+    const content = $('wrapped-content');
+    content.innerHTML = `
+      <div class="wrapped-hero">
+        <div class="wrapped-badge">${escapeHtml(personality)}</div>
+        <div class="wrapped-big-num">${formatHoursMins(d.totalSec)}</div>
+        <div class="wrapped-sub">Total listening time tracked across Naviffy (${new Date().getFullYear()})</div>
+      </div>
+      <div class="wrapped-grid">
+        <div class="wrapped-stat"><div class="wrapped-stat-val">${formatHoursMins(d.musicSec)}</div><div class="wrapped-stat-lbl">Music (${mPct}%)</div></div>
+        <div class="wrapped-stat"><div class="wrapped-stat-val">${formatHoursMins(d.radioSec)}</div><div class="wrapped-stat-lbl">Live Radio (${rPct}%)</div></div>
+        <div class="wrapped-stat"><div class="wrapped-stat-val">${formatHoursMins(d.podcastSec)}</div><div class="wrapped-stat-lbl">Podcasts (${pPct}%)</div></div>
+        <div class="wrapped-stat"><div class="wrapped-stat-val">${formatHoursMins(d.bookSec)}</div><div class="wrapped-stat-lbl">Audiobooks (${bPct}%)</div></div>
+        <div class="wrapped-stat"><div class="wrapped-stat-val">${d.radioDiscoveries}</div><div class="wrapped-stat-lbl">Radio Discoveries</div></div>
+        <div class="wrapped-stat"><div class="wrapped-stat-val">${d.soulseekDownloads}</div><div class="wrapped-stat-lbl">Soulseek Gems</div></div>
+        <div class="wrapped-stat"><div class="wrapped-stat-val">${d.completedPods}</div><div class="wrapped-stat-lbl">Episodes Finished</div></div>
+        <div class="wrapped-stat"><div class="wrapped-stat-val">${d.totalBookmarks}</div><div class="wrapped-stat-lbl">Book Bookmarks</div></div>
+      </div>
+      ${
+        d.topRadios?.length
+          ? `
+        <div class="section-header" style="margin-bottom:8px"><h3 style="font-size:14px">Top Radio Stations</h3></div>
+        <div class="wrapped-top-list" style="margin-bottom:14px">
+          ${d.topRadios
+            .map(
+              (r, i) =>
+                `<div class="wrapped-top-row"><span><strong>#${i + 1}</strong> ${escapeHtml(r.name)}</span><span style="color:var(--text-secondary)">${formatHoursMins(r.sec)}</span></div>`
+            )
+            .join('')}
+        </div>
+      `
+          : ''
+      }
+      ${
+        d.topAlbums?.length
+          ? `
+        <div class="section-header" style="margin-bottom:8px"><h3 style="font-size:14px">Most Played Albums</h3></div>
+        <div class="wrapped-top-list">
+          ${d.topAlbums
+            .map(
+              (a, i) =>
+                `<div class="wrapped-top-row"><span><strong>#${i + 1}</strong> ${escapeHtml(a.name || a.title || '')}</span><span style="color:var(--text-secondary)">${escapeHtml(a.artist || '')}</span></div>`
+            )
+            .join('')}
+        </div>
+      `
+          : ''
+      }
+    `;
+    $('wrapped-modal').classList.remove('hidden');
+  }
+
+  $('wrapped-modal-close')?.addEventListener('click', () => $('wrapped-modal').classList.add('hidden'));
+  $('wrapped-modal')?.addEventListener('click', (e) => {
+    if (e.target.id === 'wrapped-modal') $('wrapped-modal').classList.add('hidden');
+  });
+
+  $('wrapped-copy-btn')?.addEventListener('click', async () => {
+    const d = state.wrappedData;
+    if (!d) return;
+    const personality = computeListeningPersonality(d);
+    const lines = [
+      `🎧 My Naviffy Wrapped (${new Date().getFullYear()})`,
+      `${personality}`,
+      `⏱ Total Listening: ${formatHoursMins(d.totalSec)}`,
+      `• Music: ${formatHoursMins(d.musicSec)} | Radio: ${formatHoursMins(d.radioSec)} | Podcasts: ${formatHoursMins(d.podcastSec)} | Audiobooks: ${formatHoursMins(d.bookSec)}`,
+      `📻 Radio Discoveries: ${d.radioDiscoveries} | ⬇ Soulseek Gems: ${d.soulseekDownloads} | 📚 Bookmarks: ${d.totalBookmarks}`
+    ];
+    if (d.topRadios?.[0]) lines.push(`⭐ #1 Radio Station: ${d.topRadios[0].name} (${formatHoursMins(d.topRadios[0].sec)})`);
+    if (d.topAlbums?.[0]) lines.push(`💿 #1 Album: ${d.topAlbums[0].name || d.topAlbums[0].title} — ${d.topAlbums[0].artist || ''}`);
+    try {
+      await navigator.clipboard.writeText(lines.join('\n'));
+      showToast('Copied Wrapped summary to clipboard!');
+    } catch {
+      showToast('Could not access clipboard');
+    }
+  });
+
+  $('wrapped-download-btn')?.addEventListener('click', () => {
+    const d = state.wrappedData;
+    if (!d) return;
+    const canvas = document.createElement('canvas');
+    canvas.width = 1080;
+    canvas.height = 1350;
+    const ctx = canvas.getContext('2d');
+
+    const grad = ctx.createLinearGradient(0, 0, 1080, 1350);
+    grad.addColorStop(0, '#0f172a');
+    grad.addColorStop(0.5, '#1e1b4b');
+    grad.addColorStop(1, '#14532d');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, 1080, 1350);
+
+    ctx.fillStyle = '#1ed760';
+    ctx.font = 'bold 34px -apple-system, BlinkMacSystemFont, sans-serif';
+    ctx.fillText(`NAVIFFY WRAPPED • ${new Date().getFullYear()}`, 80, 120);
+
+    ctx.fillStyle = '#fef08a';
+    ctx.font = 'bold 42px -apple-system, BlinkMacSystemFont, sans-serif';
+    ctx.fillText(computeListeningPersonality(d), 80, 195);
+
+    ctx.fillStyle = '#ffffff';
+    ctx.font = '900 116px -apple-system, BlinkMacSystemFont, sans-serif';
+    ctx.fillText(formatHoursMins(d.totalSec), 80, 340);
+
+    ctx.fillStyle = '#cbd5e1';
+    ctx.font = '32px -apple-system, BlinkMacSystemFont, sans-serif';
+    ctx.fillText('Total Listening Time', 80, 395);
+
+    const rows = [
+      ['Music', formatHoursMins(d.musicSec), '#1ed760'],
+      ['Live Radio', formatHoursMins(d.radioSec), '#f43f5e'],
+      ['Podcasts', formatHoursMins(d.podcastSec), '#38bdf8'],
+      ['Audiobooks', formatHoursMins(d.bookSec), '#a855f7']
+    ];
+    rows.forEach(([label, val, color], idx) => {
+      const y = 490 + idx * 82;
+      ctx.fillStyle = color;
+      ctx.beginPath();
+      ctx.arc(96, y - 12, 12, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#e2e8f0';
+      ctx.font = '34px -apple-system, BlinkMacSystemFont, sans-serif';
+      ctx.fillText(label, 130, y);
+      ctx.fillStyle = '#ffffff';
+      ctx.font = 'bold 36px -apple-system, BlinkMacSystemFont, sans-serif';
+      ctx.fillText(val, 680, y);
+    });
+
+    ctx.fillStyle = 'rgba(255,255,255,0.12)';
+    ctx.fillRect(80, 825, 920, 2);
+
+    ctx.fillStyle = '#94a3b8';
+    ctx.font = 'bold 28px -apple-system, BlinkMacSystemFont, sans-serif';
+    ctx.fillText('HIGHLIGHTS', 80, 885);
+
+    const highlights = [
+      `Radio Discoveries: ${d.radioDiscoveries}`,
+      `Soulseek Downloads: ${d.soulseekDownloads}`,
+      `Podcast Episodes Finished: ${d.completedPods}`,
+      `Audiobook Bookmarks: ${d.totalBookmarks}`,
+      d.topRadios?.[0] ? `Top Radio: ${d.topRadios[0].name}` : '',
+      d.topAlbums?.[0] ? `Top Album: ${d.topAlbums[0].name || d.topAlbums[0].title}` : ''
+    ].filter(Boolean);
+
+    ctx.fillStyle = '#ffffff';
+    ctx.font = '32px -apple-system, BlinkMacSystemFont, sans-serif';
+    highlights.slice(0, 6).forEach((line, i) => {
+      ctx.fillText(line.slice(0, 48), 80, 945 + i * 56);
+    });
+
+    ctx.fillStyle = 'rgba(255,255,255,0.5)';
+    ctx.font = '24px -apple-system, BlinkMacSystemFont, sans-serif';
+    ctx.fillText('Self-hosted with Naviffy', 80, 1295);
+
+    const a = document.createElement('a');
+    a.href = canvas.toDataURL('image/png');
+    a.download = `naviffy-wrapped-${new Date().getFullYear()}.png`;
+    a.click();
+    showToast('Saved Naviffy Wrapped PNG!');
   });
 
   if ('serviceWorker' in navigator) {

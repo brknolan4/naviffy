@@ -22,6 +22,29 @@ const DEFAULT_ABS_TOKEN = process.env.ABS_TOKEN || '';
 const DEFAULT_AUDD_TOKEN = process.env.AUDD_API_TOKEN || '';
 const ALLOW_PRIVATE_PROXY = String(process.env.ALLOW_PRIVATE_PROXY || '').toLowerCase() === 'true';
 const artworkCache = new Map();
+const remoteDevices = new Map(); // key: `${username}::${deviceId}` -> snapshot
+const remoteCommands = new Map(); // key: `${username}::${deviceId}` -> [{ id, command, payload, from, ts }]
+
+function pruneRemoteDevices() {
+  const cutoff = Date.now() - 45000;
+  for (const [k, dev] of remoteDevices.entries()) {
+    if (!dev || dev.lastSeen < cutoff) {
+      remoteDevices.delete(k);
+      remoteCommands.delete(k);
+    }
+  }
+}
+
+function listRemoteDevicesForUser(username) {
+  pruneRemoteDevices();
+  const prefix = `${sanitizeUsername(username)}::`;
+  const list = [];
+  for (const [k, dev] of remoteDevices.entries()) {
+    if (k.startsWith(prefix)) list.push(dev);
+  }
+  list.sort((a, b) => (b.isPlaying ? 1 : 0) - (a.isPlaying ? 1 : 0) || b.lastSeen - a.lastSeen);
+  return list;
+}
 
 function isBlockedExternalHost(hostname) {
   const h = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
@@ -4379,6 +4402,73 @@ const server = http.createServer(async (req, res) => {
     store.bookmarks = store.bookmarks.filter((b) => String(b.id) !== String(id));
     saveBookmarksStore(u, store);
     return sendJson(res, 200, { ok: true });
+  }
+
+  // --- Cross-Device Remote Control & Playback Handoff API ---
+  if (pathname === '/api/remote/heartbeat' && req.method === 'POST') {
+    try {
+      const u = sanitizeUsername(getReqUser(req, urlObj));
+      const body = await readJsonBody(req);
+      const deviceId = String(body.deviceId || '').trim().slice(0, 64);
+      if (!deviceId) return sendJson(res, 400, { error: 'deviceId is required' });
+      const key = `${u}::${deviceId}`;
+      const snapshot = {
+        deviceId,
+        deviceName: String(body.deviceName || 'Naviffy Device').trim().slice(0, 60),
+        isPlaying: Boolean(body.isPlaying),
+        volume: Number.isFinite(Number(body.volume)) ? Math.min(1, Math.max(0, Number(body.volume))) : 0.9,
+        currentTime: Math.max(0, Number(body.currentTime || 0)),
+        duration: Math.max(0, Number(body.duration || 0)),
+        podcastSpeed: Number(body.podcastSpeed || 1),
+        currentItem: body.currentItem && typeof body.currentItem === 'object' ? body.currentItem : null,
+        queue: Array.isArray(body.queue) ? body.queue.slice(0, 150) : [],
+        queueIndex: Number.isFinite(Number(body.queueIndex)) ? Number(body.queueIndex) : -1,
+        lastSeen: Date.now()
+      };
+      remoteDevices.set(key, snapshot);
+      const pending = remoteCommands.get(key) || [];
+      if (pending.length) remoteCommands.set(key, []);
+      return sendJson(res, 200, {
+        devices: listRemoteDevicesForUser(u),
+        commands: pending
+      });
+    } catch (err) {
+      return sendJson(res, 400, { error: err.message });
+    }
+  }
+
+  if (pathname === '/api/remote/devices' && req.method === 'GET') {
+    const u = sanitizeUsername(getReqUser(req, urlObj));
+    return sendJson(res, 200, { devices: listRemoteDevicesForUser(u) });
+  }
+
+  if (pathname === '/api/remote/command' && req.method === 'POST') {
+    try {
+      const u = sanitizeUsername(getReqUser(req, urlObj));
+      const body = await readJsonBody(req);
+      const targetDeviceId = String(body.targetDeviceId || '').trim().slice(0, 64);
+      const command = String(body.command || '').trim();
+      if (!targetDeviceId || !command) {
+        return sendJson(res, 400, { error: 'targetDeviceId and command are required' });
+      }
+      const key = `${u}::${targetDeviceId}`;
+      if (!remoteDevices.has(key)) {
+        return sendJson(res, 404, { error: 'Target device is no longer online' });
+      }
+      const list = remoteCommands.get(key) || [];
+      list.push({
+        id: crypto.randomBytes(4).toString('hex'),
+        command,
+        payload: body.payload && typeof body.payload === 'object' ? body.payload : {},
+        from: String(body.fromDeviceName || 'Remote').slice(0, 60),
+        ts: Date.now()
+      });
+      if (list.length > 25) list.splice(0, list.length - 25);
+      remoteCommands.set(key, list);
+      return sendJson(res, 200, { ok: true });
+    } catch (err) {
+      return sendJson(res, 400, { error: err.message });
+    }
   }
 
   // Static PWA assets
